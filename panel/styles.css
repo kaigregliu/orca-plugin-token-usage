@@ -118,7 +118,7 @@ code,
   z-index: 20;
   background: var(--orca-background, #0f1115);
   border-bottom: 1px solid var(--orca-border, #27272a);
-  padding: 10px 12px 8px;
+  padding: 10px 14px 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -220,6 +220,14 @@ code,
 
 .filter-row-bottom {
   justify-content: space-between;
+  gap: 8px 12px;
+  padding-right: 4px;
+}
+
+.filter-row-bottom .toggle-inline {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding-right: 2px;
 }
 
 .select-ctrl,
@@ -517,6 +525,7 @@ code,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -547,11 +556,15 @@ code,
   padding-bottom: 2px;
 }
 
+.heatmap-stage {
+  display: inline-flex;
+  flex-direction: column;
+}
+
 .heatmap-svg {
   display: block;
-  width: 100%;
-  min-width: 240px;
-  height: auto;
+  flex: 0 0 auto;
+  max-width: none;
 }
 
 .heatmap-cell {

@@ -210,7 +210,10 @@ describe('Strict JSON IPC and storage guarantees', () => {
         assertStrictJson(await worker.request('peer.setToken', { token: '' }), 'peer.setToken')
         assertStrictJson(await worker.request('peer.saveRemotes', { peers: [{ id: 'peer-disabled', name: 'Offline Mac', baseUrl: 'http://100.64.0.10:17831', enabled: false }] }), 'peer.saveRemotes')
         assertStrictJson(await worker.request('peer.testConnection', { baseUrl: 'ftp://invalid' }), 'peer.testConnection')
-        assertStrictJson(await worker.request('peer.discoverOrca'), 'peer.discoverOrca')
+        const discoveredRes = await worker.request('peer.discoverOrca')
+        assertStrictJson(discoveredRes, 'peer.discoverOrca')
+        assert.equal(typeof discoveredRes.alreadyConfiguredCount, 'number')
+        assert.ok(Array.isArray(discoveredRes.peers))
 
         // Verify commands & posts
         await worker.command('token-usage.openPanel')

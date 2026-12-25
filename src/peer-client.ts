@@ -50,6 +50,76 @@ export function normalizePeerBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '')
 }
 
+export interface PeerUrlMatchKeys {
+  normalizedBaseUrl: string
+  origin: string | null
+  hostPort: string | null
+}
+
+export function extractPeerUrlMatchKeys(raw: string): PeerUrlMatchKeys {
+  const cleaned = normalizePeerBaseUrl(raw)
+  if (!cleaned) {
+    return { normalizedBaseUrl: '', origin: null, hostPort: null }
+  }
+  try {
+    const u = new URL(cleaned)
+    const pathname = u.pathname.replace(/\/+$/, '')
+    const origin = u.origin.toLowerCase()
+    const hostname = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    const port =
+      u.port ||
+      (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '')
+    return {
+      normalizedBaseUrl: `${origin}${pathname}`,
+      origin,
+      hostPort: hostname ? `${hostname}:${port}` : null
+    }
+  } catch {
+    return {
+      normalizedBaseUrl: cleaned.toLowerCase(),
+      origin: null,
+      hostPort: null
+    }
+  }
+}
+
+export function filterUnaddedDiscoveredPeers<
+  T extends Pick<DiscoveredOrcaPeer, 'suggestedBaseUrl'>
+>(
+  discovered: readonly T[],
+  configured: ReadonlyArray<Pick<RemotePeerConfig, 'baseUrl'>>
+): { unadded: T[]; alreadyAddedCount: number } {
+  const baseUrls = new Set<string>()
+  const origins = new Set<string>()
+  const hostPorts = new Set<string>()
+
+  for (const peer of configured) {
+    if (!peer || typeof peer.baseUrl !== 'string') continue
+    const keys = extractPeerUrlMatchKeys(peer.baseUrl)
+    if (keys.normalizedBaseUrl) baseUrls.add(keys.normalizedBaseUrl)
+    if (keys.origin) origins.add(keys.origin)
+    if (keys.hostPort) hostPorts.add(keys.hostPort)
+  }
+
+  const unadded: T[] = []
+  let alreadyAddedCount = 0
+  for (const item of discovered) {
+    if (!item || typeof item.suggestedBaseUrl !== 'string') continue
+    const keys = extractPeerUrlMatchKeys(item.suggestedBaseUrl)
+    const isConfigured =
+      (keys.normalizedBaseUrl !== '' && baseUrls.has(keys.normalizedBaseUrl)) ||
+      (keys.origin !== null && origins.has(keys.origin)) ||
+      (keys.hostPort !== null && hostPorts.has(keys.hostPort))
+    if (isConfigured) {
+      alreadyAddedCount++
+    } else {
+      unadded.push(item)
+    }
+  }
+
+  return { unadded, alreadyAddedCount }
+}
+
 export function isValidHttpBaseUrl(raw: string): boolean {
   const cleaned = normalizePeerBaseUrl(raw)
   if (!cleaned) return false

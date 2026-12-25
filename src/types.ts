@@ -165,6 +165,12 @@ export interface DiscoveredOrcaPeer {
   sourceEndpoint: string
 }
 
+export interface PeerDiscoveryResult {
+  peers: DiscoveredOrcaPeer[]
+  alreadyConfiguredCount: number
+  warning?: string
+}
+
 export interface PeerServerStatus {
   enabled: boolean
   running: boolean
