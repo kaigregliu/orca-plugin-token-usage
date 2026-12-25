@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-usage",
   "name": "Token Usage",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI, Claude Code, WSL, and peer Orca machines.",
   "author": {
     "name": "kaigregliu",
@@ -33,7 +33,7 @@
         "text": "Tokens: --",
         "icon": "bar-chart-3",
         "tone": "neutral",
-        "tooltip": "Today's AI coding agent token usage and estimated cost",
+        "tooltip": "Today's AI coding agent token usage",
         "alignment": "right",
         "command": "token-usage.openPanel"
       }
@@ -106,11 +106,18 @@
         "default": false
       },
       {
+        "key": "showCostEstimates",
+        "title": "Show Estimated Cost & Model Pricing",
+        "description": "Display estimated USD cost across the Token Usage panel, summaries, and the Model Pricing editor. Hidden by default.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "showCostInStatusBar",
         "title": "Show Estimated Cost in Status Bar",
-        "description": "Include estimated USD cost beside today's token count in the Orca status bar.",
+        "description": "Include estimated USD cost beside today's token count in the Orca status bar (requires Show Estimated Cost & Model Pricing).",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "refreshIntervalSec",

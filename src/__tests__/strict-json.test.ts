@@ -152,7 +152,8 @@ describe('Strict JSON IPC and storage guarantees', () => {
           enableKimi: true,
           enableClaude: true,
           enableWslScan: false,
-          showCostInStatusBar: true,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
           refreshIntervalSec: 300,
           customPathsJson: JSON.stringify(customPaths),
           peerServerEnabled: false,
@@ -200,6 +201,8 @@ describe('Strict JSON IPC and storage guarantees', () => {
         assertStrictJson(await worker.request('sources.setEnabled', { provider: 'claude', enabled: true }), 'sources.setEnabled')
         assertStrictJson(await worker.request('sources.setWslEnabled', { enabled: false }), 'sources.setWslEnabled')
         assertStrictJson(await worker.request('sources.saveCustomPaths', { customPaths: customPaths as never }), 'sources.saveCustomPaths')
+        assertStrictJson(await worker.request('display.setShowCost', { enabled: true }), 'display.setShowCost.true')
+        assertStrictJson(await worker.request('display.setShowCost', { enabled: false }), 'display.setShowCost.false')
         assertStrictJson(await worker.request('pricing.save', { pricing: refreshed.pricing }), 'pricing.save')
         assertStrictJson(await worker.request('pricing.reset'), 'pricing.reset')
         assertStrictJson(await worker.request('peer.updateServer', { enabled: false, host: '127.0.0.1', port: 17831, machineAlias: 'Strict Test' }), 'peer.updateServer')

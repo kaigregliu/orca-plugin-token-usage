@@ -22,3 +22,23 @@ export declare function savePeerServerWithOptionalToken<TRes = unknown>(options:
   pendingToken: string
   lastGeneratedToken: string
 }): Promise<{ savedToken: boolean; serverRes: TRes }>
+
+export interface PeerAddFeedback {
+  variant: 'success' | 'warning' | 'error'
+  peerId: string | null
+  title: string
+  detail: string
+}
+
+export declare function buildPeerAddFeedback(
+  addedPeer: { id?: string; name?: string; baseUrl?: string },
+  peerStatuses?: ReadonlyArray<{
+    id?: string
+    baseUrl?: string
+    status?: string
+    alias?: string
+    platform?: string
+    error?: string
+  }>,
+  savedRemotePeers?: ReadonlyArray<{ id?: string }>
+): PeerAddFeedback

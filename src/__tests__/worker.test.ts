@@ -12,7 +12,8 @@ describe('Token Usage Orca Worker integration', () => {
         enableKimi: false,
         enableClaude: false,
         enableWslScan: false,
-        showCostInStatusBar: true,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
         refreshIntervalSec: 300,
         customPathsJson: '[]',
         peerServerEnabled: false,
@@ -204,6 +205,180 @@ describe('Token Usage Orca Worker integration', () => {
       const loaded2 = await peerStore.getCached('peer-large')
       assert.equal(loaded2?.buckets.length, 10)
 
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('defaults hide cost estimates across settings, status bar, and summaries; display.setShowCost toggles both cleanly', async () => {
+    const host = mockHost({
+      settings: {
+        machineAlias: 'Default Rig',
+        enableAntigravity: false,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        enableWslScan: false,
+        refreshIntervalSec: 300,
+        customPathsJson: '[]',
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeersJson: '[]'
+      },
+      results: {
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [], truncated: false },
+        'agent.listSessions': {
+          sessions: [
+            {
+              sessionId: 'sess-cost-toggle-1',
+              agent: 'opencode',
+              title: 'Cost toggle test',
+              workspaceId: null,
+              hostId: 'local',
+              branch: null,
+              createdAt: Date.now() - 5_000,
+              updatedAt: Date.now(),
+              messageCount: 2,
+              totalTokens: 50_000,
+              running: false
+            }
+          ],
+          truncated: false
+        }
+      }
+    })
+
+    const worker = await mountWorker(workerMain, { host })
+    try {
+      // Defaults: both showCostEstimates and showCostInStatusBar are false
+      const defaultSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assertStrictJson(defaultSnap, 'costToggle.defaultSnap')
+      assert.equal(defaultSnap.settings.showCostEstimates, false)
+      assert.equal(defaultSnap.settings.showCostInStatusBar, false)
+
+      // Status bar displays compact tokens only without USD cost
+      const statusCallsDefault = host.callsOf('statusBar.update') as {
+        text: string
+        tooltip: string
+      }[]
+      assert.ok(statusCallsDefault.length >= 1)
+      const latestDefaultStatus = statusCallsDefault[statusCallsDefault.length - 1]!
+      assert.equal(latestDefaultStatus.text, '50.0K tok')
+      assert.equal(latestDefaultStatus.text.includes('$'), false)
+      assert.equal(latestDefaultStatus.tooltip.includes('$'), false)
+
+      // Summary text & refresh message omit Est. Cost when hidden
+      const hiddenSummary = (await worker.command('token-usage.copySummary')) as string
+      assert.ok(hiddenSummary.includes('50.0K tokens'))
+      assert.equal(hiddenSummary.includes('Est. Cost'), false)
+      assert.equal(hiddenSummary.includes('$'), false)
+
+      const hiddenRefresh = (await worker.command('token-usage.refresh')) as string
+      assert.ok(hiddenRefresh.includes('50.0K tokens'))
+      assert.equal(hiddenRefresh.includes('$'), false)
+
+      // Toggle ON via display.setShowCost RPC
+      const enabledRes = await worker.request('display.setShowCost', { enabled: true })
+      assertStrictJson(enabledRes, 'costToggle.enabledRes')
+      assert.deepEqual(enabledRes, {
+        ok: true,
+        showCostEstimates: true,
+        showCostInStatusBar: true
+      })
+
+      const enabledSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assert.equal(enabledSnap.settings.showCostEstimates, true)
+      assert.equal(enabledSnap.settings.showCostInStatusBar, true)
+
+      const statusCallsEnabled = host.callsOf('statusBar.update') as {
+        text: string
+        tooltip: string
+      }[]
+      const latestEnabledStatus = statusCallsEnabled[statusCallsEnabled.length - 1]!
+      assert.ok(latestEnabledStatus.text.startsWith('50.0K · $'))
+      assert.ok(latestEnabledStatus.tooltip.includes('$'))
+
+      const visibleSummary = (await worker.command('token-usage.copySummary')) as string
+      assert.ok(visibleSummary.includes('Est. Cost: $'))
+
+      const visibleRefresh = (await worker.command('token-usage.refresh')) as string
+      assert.ok(visibleRefresh.includes('($'))
+
+      // Toggle OFF again
+      const disabledRes = await worker.request('display.setShowCost', { enabled: false })
+      assertStrictJson(disabledRes, 'costToggle.disabledRes')
+      assert.deepEqual(disabledRes, {
+        ok: true,
+        showCostEstimates: false,
+        showCostInStatusBar: false
+      })
+
+      const statusCallsDisabled = host.callsOf('statusBar.update') as {
+        text: string
+        tooltip: string
+      }[]
+      const latestDisabledStatus = statusCallsDisabled[statusCallsDisabled.length - 1]!
+      assert.equal(latestDisabledStatus.text, '50.0K tok')
+      assert.equal(latestDisabledStatus.tooltip.includes('$'), false)
+
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('master showCostEstimates=false keeps status bar cost hidden even if showCostInStatusBar=true', async () => {
+    const host = mockHost({
+      settings: {
+        machineAlias: 'Master Flag Rig',
+        enableAntigravity: false,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: true,
+        refreshIntervalSec: 300,
+        customPathsJson: '[]',
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeersJson: '[]'
+      },
+      results: {
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [], truncated: false },
+        'agent.listSessions': {
+          sessions: [
+            {
+              sessionId: 'sess-master-1',
+              agent: 'opencode',
+              title: 'Master flag test',
+              workspaceId: null,
+              hostId: 'local',
+              branch: null,
+              createdAt: Date.now() - 5_000,
+              updatedAt: Date.now(),
+              messageCount: 1,
+              totalTokens: 12_000,
+              running: false
+            }
+          ],
+          truncated: false
+        }
+      }
+    })
+
+    const worker = await mountWorker(workerMain, { host })
+    try {
+      await worker.request('usage.getDashboard', { range: 'today' })
+      const calls = host.callsOf('statusBar.update') as { text: string; tooltip: string }[]
+      const latest = calls[calls.length - 1]!
+      assert.equal(latest.text, '12.0K tok')
+      assert.equal(latest.tooltip.includes('$'), false)
       assert.deepEqual(worker.refusals, [])
     } finally {
       await worker.deactivate()

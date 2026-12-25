@@ -193,6 +193,7 @@ export interface PluginSettingsState {
   enableKimi: boolean
   enableClaude: boolean
   enableWslScan: boolean
+  showCostEstimates: boolean
   showCostInStatusBar: boolean
   refreshIntervalSec: number
   customPaths: CustomSourcePath[]

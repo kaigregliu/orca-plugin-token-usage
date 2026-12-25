@@ -212,6 +212,7 @@
               <button id="btnDiscoverPeers" class="btn btn-ghost btn-sm" type="button">Discover Paired Orca</button>
             </div>
             <div id="discoveredPeersBox" class="stack-xs hidden"></div>
+            <div id="peerAddFeedback" class="peer-feedback hidden" role="status" aria-live="polite"></div>
             <div id="remotePeersList" class="stack-sm"></div>
             <form id="addPeerForm" class="inline-form">
               <input id="peerNameInput" class="input-ctrl" type="text" placeholder="Name (e.g. Mac Mini)" required />
@@ -221,6 +222,21 @@
           </div>
 
           <div class="card">
+            <div class="card-header">
+              <h2>Display &amp; Cost Estimation</h2>
+            </div>
+            <div class="setting-row">
+              <label class="toggle-inline toggle-strong">
+                <input id="showCostToggle" type="checkbox" />
+                <span>Show Estimated Cost &amp; Model Pricing (USD / 1M Tokens)</span>
+              </label>
+              <div class="muted-xs setting-help">
+                Hidden by default. Turn on to show estimated USD costs across Overview, tables, and the status bar, and to edit per-model pricing rates.
+              </div>
+            </div>
+          </div>
+
+          <div id="pricingCard" class="card hidden">
             <div class="card-header">
               <h2>Model Pricing (USD / 1M Tokens)</h2>
               <div class="row-gap-xs">

@@ -152,7 +152,8 @@ function readSettingsFromRecord(raw: Record<string, JsonValue>): PluginSettingsS
     enableKimi: bool('enableKimi', true),
     enableClaude: bool('enableClaude', true),
     enableWslScan: bool('enableWslScan', false),
-    showCostInStatusBar: bool('showCostInStatusBar', true),
+    showCostEstimates: bool('showCostEstimates', false),
+    showCostInStatusBar: bool('showCostInStatusBar', false),
     refreshIntervalSec: int('refreshIntervalSec', 120, 30, 3600),
     customPaths: parseJsonArray(raw.customPathsJson, validateCustomPath),
     peerServerEnabled: bool('peerServerEnabled', false),
@@ -519,12 +520,17 @@ async function updateStatusBar(rt: WorkerRuntime): Promise<{ todayTokens: number
   const todayCostUsd = todaySnap.kpis.estimatedCostUsd
 
   const tokenText = formatTokensCompact(todayTokens)
-  const text = rt.settings.showCostInStatusBar
+  const showStatusBarCost = rt.settings.showCostEstimates && rt.settings.showCostInStatusBar
+  const text = showStatusBarCost
     ? `${tokenText} · ${formatCostUsd(todayCostUsd)}`
     : `${tokenText} tok`
 
+  const todaySummary = showStatusBarCost
+    ? `Today: ${todayTokens.toLocaleString('en-US')} tokens (${formatCostUsd(todayCostUsd)})`
+    : `Today: ${todayTokens.toLocaleString('en-US')} tokens`
+
   const tooltip = [
-    `Today: ${todayTokens.toLocaleString('en-US')} tokens (${formatCostUsd(todayCostUsd)})`,
+    todaySummary,
     `Cache hit: ${(todaySnap.kpis.cacheHitRate * 100).toFixed(1)}% · ${todaySnap.kpis.totalSessions} session(s)`,
     `Click to view Token Usage summary`
   ]
@@ -761,6 +767,20 @@ function registerHandlers(rt: WorkerRuntime): void {
       return { ok: true as const }
     }),
 
+    handleStrict('display.setShowCost', async ({ enabled }) => {
+      const next = Boolean(enabled)
+      await writeOwnSettings(rt, async () => {
+        await orca.settings.set('showCostEstimates', next)
+        await orca.settings.set('showCostInStatusBar', next)
+      })
+      await updateStatusBar(rt)
+      return {
+        ok: true as const,
+        showCostEstimates: rt.settings.showCostEstimates,
+        showCostInStatusBar: rt.settings.showCostInStatusBar
+      }
+    }),
+
     handleStrict('pricing.save', async ({ pricing }) => {
       rt.pricing = sanitizePricingTable(pricing)
       await orca.storage.set(STORAGE_KEYS.pricing, toStrictJson(rt.pricing))
@@ -854,7 +874,9 @@ function registerHandlers(rt: WorkerRuntime): void {
     orca.commands.register('token-usage.refresh', async () => {
       await performRefresh(rt, false)
       const todaySnap = makeSnapshot(rt, { range: 'today' })
-      return `Refreshed Token Usage. Today: ${formatTokensCompact(todaySnap.kpis.totalTokens)} tokens (${formatCostUsd(todaySnap.kpis.estimatedCostUsd)}).`
+      return rt.settings.showCostEstimates
+        ? `Refreshed Token Usage. Today: ${formatTokensCompact(todaySnap.kpis.totalTokens)} tokens (${formatCostUsd(todaySnap.kpis.estimatedCostUsd)}).`
+        : `Refreshed Token Usage. Today: ${formatTokensCompact(todaySnap.kpis.totalTokens)} tokens.`
     }),
 
     orca.commands.register('token-usage.copySummary', async () => {
