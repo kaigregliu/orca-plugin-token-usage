@@ -577,7 +577,7 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
 
       const mmDb = new DatabaseSync(path.join(mmDir, 'sqlite.db'))
       mmDb.exec(`
-        CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, parent_session_id TEXT);
+        CREATE TABLE sessions (session_id TEXT PRIMARY KEY, workspace_dir TEXT, parent_session_id TEXT);
         CREATE TABLE session_peers (session_id TEXT PRIMARY KEY, parent_session_id TEXT);
         CREATE TABLE token_usage (
           id INTEGER PRIMARY KEY,
@@ -590,7 +590,7 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
           reasoning_tokens INTEGER,
           cache_read_tokens INTEGER,
           cache_write_tokens INTEGER,
-          created_at INTEGER
+          ts INTEGER
         );
       `)
       mmDb.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run('mm-s1', '/repos/mm-app', null)
@@ -648,6 +648,8 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         hasActiveOpenCodeDb: true
       })
       assert.equal(withGuard.records.length, 1)
+      assert.equal(withGuard.records[0]?.timestampMs, 1797760010000)
+      assert.equal(withGuard.records[0]?.projectName, 'mm-app')
       assert.equal(withGuard.records[0]!.dedupKey, 'minimax:2')
 
       // Toggling hasActiveOpenCodeDb=false MUST invalidate cache and return both rows

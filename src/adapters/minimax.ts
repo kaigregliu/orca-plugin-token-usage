@@ -155,13 +155,13 @@ export const minimaxAdapter: UsageAdapter = {
             firstColExpr(tCols, 't', ['reasoning_tokens'], 'reasoning_tokens'),
             firstColExpr(tCols, 't', ['cache_read_tokens'], 'cache_read_tokens'),
             firstColExpr(tCols, 't', ['cache_write_tokens'], 'cache_write_tokens'),
-            firstColExpr(tCols, 't', ['created_at', 'timestamp', 'updated_at'], 'ts'),
+            firstColExpr(tCols, 't', ['ts', 'created_at', 'timestamp', 'updated_at'], 'ts'),
             ...(hasSessions && sCols.has('session_id')
               ? [
                   firstColExpr(
                     sCols,
                     's',
-                    ['cwd', 'workspace_path', 'directory', 'project_path'],
+                    ['workspace_dir', 'cwd', 'workspace_path', 'directory', 'project_path'],
                     's_cwd'
                   ),
                   firstColExpr(sCols, 's', ['parent_session_id', 'parent_id'], 's_parent_id')
@@ -172,7 +172,7 @@ export const minimaxAdapter: UsageAdapter = {
                   firstColExpr(
                     pCols,
                     'p',
-                    ['cwd', 'workspace_path', 'directory', 'project_path'],
+                    ['workspace_dir', 'cwd', 'workspace_path', 'directory', 'project_path'],
                     'p_cwd'
                   ),
                   firstColExpr(pCols, 'p', ['parent_session_id', 'parent_id'], 'p_parent_id')

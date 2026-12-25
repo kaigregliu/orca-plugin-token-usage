@@ -2,7 +2,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   type FileScanCache,
   type UsageAdapter,
-  recordsToCompactBuckets
+  recordsToCompactBuckets,
+  resolveSqliteDbPath
 } from './adapters/index.ts'
 import { antigravityAdapter } from './adapters/antigravity.ts'
 import { claudeAdapter } from './adapters/claude.ts'
@@ -99,7 +100,9 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
 
   const hasActiveOpenCodeDb =
     isLocalProviderEnabled('opencode', settings) &&
-    discovered.some((d) => d.provider === 'opencode' && d.exists)
+    discovered.some(
+      (d) => d.provider === 'opencode' && d.exists && resolveSqliteDbPath(d.path, 'opencode.db') !== null
+    )
 
   const enabledLocalProviders = new Set<LocalProviderId>()
   const sources: SourceStatus[] = []
