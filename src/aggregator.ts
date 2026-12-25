@@ -40,7 +40,7 @@ import type {
   UsageOrigin
 } from './types.ts'
 
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.1.1'
 
 export const PROVIDER_LABELS: Record<ProviderId, string> = {
   antigravity: 'Antigravity',

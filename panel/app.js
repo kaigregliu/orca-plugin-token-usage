@@ -1,3 +1,9 @@
+import {
+  computeHeatmapMonthLabels,
+  formatSuggestedHostLabel,
+  savePeerServerWithOptionalToken
+} from './panel-helpers.js'
+
 const state = {
   tab: 'overview',
   query: {
@@ -223,18 +229,20 @@ function renderHeatmap(snap) {
   const gap = 3
   const step = cellSize + gap
   const leftPad = 24
+  const rightPad = 14
   const topPad = 14
 
   // Pad start to align first cell on its UTC day-of-week row (0=Sun..6=Sat)
   const firstDow = new Date(`${cells[0].day}T00:00:00Z`).getUTCDay()
   const totalSlots = firstDow + cells.length
   const cols = Math.ceil(totalSlots / 7)
-  const width = leftPad + cols * step + 4
+  const width = leftPad + cols * step + rightPad
   const height = topPad + 7 * step + 4
 
-  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-  const monthLabels = []
-  let prevMonth = -1
+  const monthLabels = computeHeatmapMonthLabels(cells, 3).map((m) => {
+    const x = leftPad + m.col * step
+    return `<text x="${x}" y="10" font-size="9" fill="var(--tu-muted-fg, var(--orca-muted-foreground, #a1a1aa))">${escapeHtml(m.label)}</text>`
+  })
 
   const rects = []
   cells.forEach((cell, idx) => {
@@ -243,14 +251,6 @@ function renderHeatmap(snap) {
     const row = slot % 7
     const x = leftPad + col * step
     const y = topPad + row * step
-
-    const month = Number(cell.day.slice(5, 7)) - 1
-    if (month !== prevMonth && row <= 2) {
-      monthLabels.push(
-        `<text x="${x}" y="10" font-size="9" fill="var(--orca-muted-foreground, #a1a1aa)">${monthNames[month] || ''}</text>`
-      )
-      prevMonth = month
-    }
 
     const fill = `var(--tu-heat-${cell.level})`
     rects.push(
@@ -463,6 +463,33 @@ function isFocusedInside(el) {
   return Boolean(el && document.activeElement && el.contains(document.activeElement))
 }
 
+function hasUnsavedBearerToken() {
+  const token = $('inputBearerToken').value.trim()
+  return Boolean(token && token !== state.lastGeneratedToken)
+}
+
+function updateServerDirtyIndicator() {
+  const dirty = state.dirtyServerForm || hasUnsavedBearerToken()
+  const btn = $('btnSaveServer')
+  const pill = $('serverUnsavedPill')
+  if (btn) {
+    btn.textContent = dirty ? 'Save Server *' : 'Save Server'
+    btn.classList.toggle('is-dirty', dirty)
+  }
+  if (pill) {
+    pill.classList.toggle('hidden', !dirty)
+  }
+}
+
+function updateSuggestedHostPillSelection() {
+  const currentHost = $('inputPeerHost').value.trim()
+  const row = $('suggestedHostsRow')
+  if (!row) return
+  for (const btn of row.querySelectorAll('.host-pill')) {
+    btn.classList.toggle('active', btn.dataset.host === currentHost)
+  }
+}
+
 function renderSourcesAndPeers(snap, options = {}) {
   const preserveInputs = Boolean(options.preserveInputs)
   // WSL toggle (only on Windows)
@@ -545,6 +572,25 @@ function renderSourcesAndPeers(snap, options = {}) {
     $('peerServerEnabled').checked = Boolean(snap.settings.peerServerEnabled)
   }
   $('labelMachineId').textContent = snap.localMachine.machineId
+
+  // Suggested bind hosts quick-fill pills
+  const suggestedHosts = Array.isArray(ps.suggestedHosts) ? ps.suggestedHosts : []
+  const suggestedWrap = $('suggestedHostsWrap')
+  const suggestedRow = $('suggestedHostsRow')
+  if (suggestedHosts.length === 0) {
+    suggestedWrap.classList.add('hidden')
+    suggestedRow.innerHTML = ''
+  } else {
+    const currentHost = $('inputPeerHost').value.trim()
+    suggestedWrap.classList.remove('hidden')
+    suggestedRow.innerHTML = suggestedHosts
+      .map((host) => {
+        const active = host === currentHost ? ' active' : ''
+        return `<button type="button" class="host-pill${active}" data-host="${escapeHtml(host)}" title="Use ${escapeHtml(host)} as Bind Host">${escapeHtml(formatSuggestedHostLabel(host))}</button>`
+      })
+      .join('')
+  }
+  updateServerDirtyIndicator()
 
   const badge = $('peerServerBadge')
   if (ps.state === 'listening') {
@@ -806,11 +852,28 @@ function wireEvents() {
   for (const id of ['inputMachineAlias', 'inputPeerHost', 'inputPeerPort', 'peerServerEnabled']) {
     $(id).addEventListener('input', () => {
       state.dirtyServerForm = true
+      if (id === 'inputPeerHost') updateSuggestedHostPillSelection()
+      updateServerDirtyIndicator()
     })
     $(id).addEventListener('change', () => {
       state.dirtyServerForm = true
+      if (id === 'inputPeerHost') updateSuggestedHostPillSelection()
+      updateServerDirtyIndicator()
     })
   }
+
+  $('inputBearerToken').addEventListener('input', () => {
+    updateServerDirtyIndicator()
+  })
+
+  $('suggestedHostsRow').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.host-pill')
+    if (!btn || !btn.dataset.host) return
+    $('inputPeerHost').value = btn.dataset.host
+    state.dirtyServerForm = true
+    updateSuggestedHostPillSelection()
+    updateServerDirtyIndicator()
+  })
 
   $('pricingTableWrap').addEventListener('input', () => {
     state.dirtyPricingTable = true
@@ -818,15 +881,31 @@ function wireEvents() {
 
   $('btnSaveServer').addEventListener('click', async () => {
     try {
-      await orca.plugin.request('peer.updateServer', {
+      const { savedToken, serverRes } = await savePeerServerWithOptionalToken({
+        request: (method, input) => orca.plugin.request(method, input),
         machineAlias: $('inputMachineAlias').value.trim(),
         enabled: $('peerServerEnabled').checked,
         host: $('inputPeerHost').value.trim() || '127.0.0.1',
-        port: Number($('inputPeerPort').value) || 17831
+        port: Number($('inputPeerPort').value) || 17831,
+        pendingToken: $('inputBearerToken').value,
+        lastGeneratedToken: state.lastGeneratedToken
       })
+      if (savedToken) {
+        $('inputBearerToken').value = ''
+        state.lastGeneratedToken = ''
+      }
       state.dirtyServerForm = false
+      updateServerDirtyIndicator()
       await fetchDashboard(false)
-      showToast('Saved Peer HTTP server settings')
+      if (serverRes?.status?.error) {
+        showToast(serverRes.status.error, true)
+      } else {
+        showToast(
+          savedToken
+            ? 'Saved Bearer token and Peer HTTP server settings'
+            : 'Saved Peer HTTP server settings'
+        )
+      }
     } catch (err) {
       showToast(`Server update failed: ${err?.message || err}`, true)
     }
@@ -838,6 +917,7 @@ function wireEvents() {
       await orca.plugin.request('peer.setToken', { token })
       $('inputBearerToken').value = ''
       state.lastGeneratedToken = ''
+      updateServerDirtyIndicator()
       await fetchDashboard(false)
       showToast(token ? 'Saved Bearer token to encrypted Secrets' : 'Cleared Bearer token')
     } catch (err) {
@@ -850,6 +930,7 @@ function wireEvents() {
       const res = await orca.plugin.request('peer.generateToken')
       state.lastGeneratedToken = res.token
       $('inputBearerToken').value = res.token
+      updateServerDirtyIndicator()
       await fetchDashboard(false)
       showToast('Generated & saved Bearer token. Click Copy to share with peer machines.')
     } catch (err) {

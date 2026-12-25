@@ -172,12 +172,19 @@
                 <input id="inputPeerPort" class="input-ctrl" type="number" min="1024" max="65535" />
               </label>
             </div>
+            <div id="suggestedHostsWrap" class="suggested-hosts-wrap hidden">
+              <span class="muted-xs">Quick-fill bind host:</span>
+              <div id="suggestedHostsRow" class="host-pills-row"></div>
+            </div>
             <div class="row-between">
               <label class="toggle-inline">
                 <input id="peerServerEnabled" type="checkbox" />
                 <span>Enable Read-Only Peer HTTP Server</span>
               </label>
-              <button id="btnSaveServer" class="btn btn-primary btn-sm" type="button">Save Server</button>
+              <div class="row-gap-xs">
+                <span id="serverUnsavedPill" class="badge badge-warn hidden">Unsaved changes</span>
+                <button id="btnSaveServer" class="btn btn-primary btn-sm" type="button">Save Server</button>
+              </div>
             </div>
             <div id="peerServerError" class="alert-warn hidden"></div>
 
@@ -195,6 +202,7 @@
                 <button id="btnGenerateToken" class="btn btn-ghost btn-sm" type="button">Generate</button>
                 <button id="btnCopyGeneratedToken" class="btn btn-ghost btn-sm hidden" type="button">Copy</button>
               </div>
+              <div class="muted-xs">Clicking <strong>Save Server</strong> also saves any new Bearer token entered here.</div>
             </div>
           </div>
 

@@ -172,6 +172,7 @@ export interface PeerServerStatus {
   port: number
   hasToken: boolean
   state: 'listening' | 'stopped' | 'blocked_no_token' | 'error'
+  suggestedHosts: string[]
   error?: string
 }
 
