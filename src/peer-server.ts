@@ -18,9 +18,19 @@ export interface PeerServerDataProvider {
   getUsage(fromMs?: number, toMs?: number): PeerUsageResponse
 }
 
+export function normalizeBindHost(host: string): string {
+  const trimmed = host.trim()
+  if (!trimmed) return '127.0.0.1'
+  // Strip IPv6 literal brackets such as [::1] -> ::1 for Node net.Server.listen
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
 export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase()
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]'
+  const h = normalizeBindHost(host).toLowerCase()
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
 }
 
 function timingSafeTokenEquals(expected: string, provided: string): boolean {
@@ -30,6 +40,7 @@ function timingSafeTokenEquals(expected: string, provided: string): boolean {
 }
 
 function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
+  if (res.headersSent) return
   const payload = JSON.stringify(body)
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -74,7 +85,7 @@ export class PeerHttpServer {
   async reconfigure(next: PeerServerConfig): Promise<PeerServerStatus> {
     const normalized: PeerServerConfig = {
       enabled: Boolean(next.enabled),
-      host: next.host.trim() || '127.0.0.1',
+      host: normalizeBindHost(next.host),
       port: Math.max(0, Math.min(65535, Math.floor(next.port))),
       token: next.token && next.token.trim().length > 0 ? next.token.trim() : null
     }
@@ -93,7 +104,6 @@ export class PeerHttpServer {
       return this.getStatus()
     }
 
-    // Refuse non-loopback binding when Bearer token is missing
     if (!normalized.token && !isLoopbackHost(normalized.host)) {
       await this.stop()
       this.state = 'blocked_no_token'
@@ -118,17 +128,33 @@ export class PeerHttpServer {
       this.handleRequest(req, res)
     })
 
+    // Defensive HTTP server timeouts & connection limit
+    srv.requestTimeout = 10_000
+    srv.headersTimeout = 5_000
+    srv.keepAliveTimeout = 5_000
+    srv.maxConnections = 64
+
     await new Promise<void>((resolve) => {
+      let settled = false
       const onError = (err: Error) => {
-        this.server = null
-        this.state = 'error'
         this.lastError = err.message
-        this.log(`[peer-server] Failed to listen on ${host}:${port}: ${err.message}`)
-        resolve()
+        this.log(`[peer-server] Server error on ${host}:${port}: ${err.message}`)
+        if (!settled) {
+          settled = true
+          this.server = null
+          this.state = 'error'
+          resolve()
+        } else if (this.server === srv) {
+          this.state = 'error'
+        }
       }
-      srv.once('error', onError)
+
+      // Keep persistent error listener attached for the server's lifetime so runtime errors never crash the worker
+      srv.on('error', onError)
+
       srv.listen(port, host, () => {
-        srv.off('error', onError)
+        if (settled) return
+        settled = true
         this.server = srv
         const addr = srv.address()
         this.boundPort =
@@ -185,7 +211,14 @@ export class PeerHttpServer {
     }
 
     if (url.pathname === '/v1/meta') {
-      sendJson(res, 200, this.provider.getMeta())
+      try {
+        sendJson(res, 200, this.provider.getMeta())
+      } catch (err) {
+        this.log(
+          `[peer-server] /v1/meta handler error: ${err instanceof Error ? err.message : String(err)}`
+        )
+        sendJson(res, 500, { error: 'Internal Server Error' })
+      }
       return
     }
 
@@ -203,7 +236,14 @@ export class PeerHttpServer {
         return
       }
 
-      sendJson(res, 200, this.provider.getUsage(fromMs, toMs))
+      try {
+        sendJson(res, 200, this.provider.getUsage(fromMs, toMs))
+      } catch (err) {
+        this.log(
+          `[peer-server] /v1/usage handler error: ${err instanceof Error ? err.message : String(err)}`
+        )
+        sendJson(res, 500, { error: 'Internal Server Error' })
+      }
       return
     }
 

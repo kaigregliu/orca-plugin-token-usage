@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   decodeAntigravityGenMetadata,
-  decodeAntigravityStepTimestampMs
+  decodeAntigravityStepInfo
 } from '../protobuf.ts'
 import { SqliteBackendUnavailableError, withReadOnlySqlite } from '../sqlite.ts'
 import type {
@@ -16,6 +16,7 @@ import {
   type AdapterScanResult,
   type CachedFileEntry,
   type UsageAdapter,
+  fileStatFingerprint,
   inferProjectNameFromPath,
   recordsToCompactBuckets
 } from './index.ts'
@@ -34,12 +35,20 @@ export function fileUriToLocalPath(uri: string): string | undefined {
   if (!trimmed.toLowerCase().startsWith('file://')) return trimmed
   try {
     const parsed = new URL(trimmed)
-    let p = decodeURIComponent(parsed.pathname)
-    // Windows file:///c:/foo or file:///C:/foo -> C:/foo
-    if (/^\/[a-zA-Z]:/.test(p)) {
-      p = p.slice(1)
+    const host = parsed.hostname
+    const decodedPath = decodeURIComponent(parsed.pathname)
+
+    // Preserve UNC / WSL hostnames such as file://wsl.localhost/Ubuntu/home/dev -> \\wsl.localhost\Ubuntu\home\dev
+    if (host && host.toLowerCase() !== 'localhost') {
+      const winSubpath = decodedPath.replace(/\//g, '\\')
+      return `\\\\${host}${winSubpath}`
     }
-    return p
+
+    // Windows drive path file:///c%3A/foo or file:///C:/foo -> c:/foo
+    if (/^\/[a-zA-Z]:/.test(decodedPath)) {
+      return decodedPath.slice(1)
+    }
+    return decodedPath
   } catch {
     return undefined
   }
@@ -68,7 +77,6 @@ function parseDateTimeMs(raw: unknown): number | undefined {
     return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
   }
   if (typeof raw !== 'string' || !raw.trim()) return undefined
-  // Example: "2026-12-08 01:00:48.2135052+00:00"
   const normalized = raw
     .trim()
     .replace(' ', 'T')
@@ -76,6 +84,16 @@ function parseDateTimeMs(raw: unknown): number | undefined {
   const ms = Date.parse(normalized)
   if (Number.isNaN(ms) || ms < 946_684_800_000) return undefined
   return ms
+}
+
+function getSummariesFingerprint(rootDir: string): string {
+  const candidates = [
+    path.join(rootDir, 'conversation_summaries.db'),
+    path.join(rootDir, 'conversations', 'conversation_summaries.db')
+  ]
+  return candidates
+    .map((c) => `${fileStatFingerprint(c)}|${fileStatFingerprint(`${c}-wal`)}`)
+    .join(';')
 }
 
 async function readConversationSummaries(
@@ -143,17 +161,32 @@ export async function parseAntigravityConversationDb(options: {
   await withReadOnlySqlite(options.dbPath, (db) => {
     if (!db.hasTable('gen_metadata')) return
 
-    // Gather optional step timestamps to assign accurate per-turn timestamps
-    const stepTimestamps: { idx: number; ts: number }[] = []
+    // Extract exact per-turn timestamps from steps.metadata field 9 (embedded usage + field 7 requestId)
+    const tsByRequestId = new Map<string, number>()
+    const tsByUsageFingerprint = new Map<string, number[]>()
+    const orderedField9Timestamps: number[] = []
+    const allStepTimestamps: number[] = []
+
     if (db.hasTable('steps')) {
       const srows = db.all<{ idx?: unknown; metadata?: unknown }>(
         'SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC'
       )
       for (const sr of srows) {
-        if (typeof sr.idx !== 'number' || !(sr.metadata instanceof Uint8Array)) continue
-        const ts = decodeAntigravityStepTimestampMs(sr.metadata)
-        if (ts !== null) {
-          stepTimestamps.push({ idx: sr.idx, ts })
+        if (!(sr.metadata instanceof Uint8Array)) continue
+        const stepInfo = decodeAntigravityStepInfo(sr.metadata)
+        if (stepInfo.timestampMs === null) continue
+
+        allStepTimestamps.push(stepInfo.timestampMs)
+        if (stepInfo.hasUsageField) {
+          orderedField9Timestamps.push(stepInfo.timestampMs)
+          if (stepInfo.requestId && !tsByRequestId.has(stepInfo.requestId)) {
+            tsByRequestId.set(stepInfo.requestId, stepInfo.timestampMs)
+          }
+          if (stepInfo.usageFingerprint) {
+            const list = tsByUsageFingerprint.get(stepInfo.usageFingerprint)
+            if (list) list.push(stepInfo.timestampMs)
+            else tsByUsageFingerprint.set(stepInfo.usageFingerprint, [stepInfo.timestampMs])
+          }
         }
       }
     }
@@ -177,16 +210,37 @@ export async function parseAntigravityConversationDb(options: {
         if (!warnings.includes(w)) warnings.push(w)
       }
 
-      let timestampMs = fallbackTs
-      if (stepTimestamps.length > 0) {
+      // Priority 1: exact field-7 request ID match from steps.metadata field 9
+      let timestampMs: number | undefined
+      if (decoded.requestId) {
+        timestampMs = tsByRequestId.get(decoded.requestId)
+      }
+      // Priority 2: exact field-9 usage bytes match
+      if (timestampMs === undefined && decoded.usageFingerprint) {
+        const queue = tsByUsageFingerprint.get(decoded.usageFingerprint)
+        if (queue && queue.length > 0) {
+          timestampMs = queue.shift()
+        }
+      }
+      // Priority 3: ordered field-9 step timestamps
+      if (timestampMs === undefined && orderedField9Timestamps.length > 0) {
+        const pos = Math.min(orderedField9Timestamps.length - 1, i)
+        timestampMs = orderedField9Timestamps[pos]
+      }
+      // Priority 4: linear interpolation across all step timestamps only when field 9 is absent
+      if (timestampMs === undefined && allStepTimestamps.length > 0) {
         const pos =
           totalRows > 1
             ? Math.min(
-                stepTimestamps.length - 1,
-                Math.floor((i / (totalRows - 1)) * (stepTimestamps.length - 1))
+                allStepTimestamps.length - 1,
+                Math.floor((i / (totalRows - 1)) * (allStepTimestamps.length - 1))
               )
-            : stepTimestamps.length - 1
-        timestampMs = stepTimestamps[pos]!.ts
+            : allStepTimestamps.length - 1
+        timestampMs = allStepTimestamps[pos]
+      }
+      // Priority 5: conversation summary last_modified_time or file mtime
+      if (timestampMs === undefined) {
+        timestampMs = fallbackTs
       }
 
       records.push({
@@ -228,6 +282,11 @@ function listConversationDbs(rootDir: string): string[] {
   }
 }
 
+function summaryMetaFingerprint(meta: ConversationSummaryMeta | undefined): string {
+  if (!meta) return ''
+  return `${meta.workspacePath ?? ''}|${meta.parentConversationId ?? ''}|${meta.lastModifiedMs ?? 0}`
+}
+
 export const antigravityAdapter: UsageAdapter = {
   provider: 'antigravity',
   label: 'Antigravity',
@@ -242,8 +301,6 @@ export const antigravityAdapter: UsageAdapter = {
     const seenSessionIds = new Set<string>()
     let fileCount = 0
 
-    // First pass: discover candidate DB files across all sources and deduplicate by conversationId
-    // so mirrored/synced copies across agy-sessions and ~/.gemini/antigravity are never double-counted.
     interface CandidateDb {
       src: (typeof ctx.sources)[number]
       dbPath: string
@@ -255,7 +312,8 @@ export const antigravityAdapter: UsageAdapter = {
     }
 
     const bestByConversationId = new Map<string, CandidateDb>()
-    const pathCounts = new Map<string, number>()
+    const summariesFpByRoot = new Map<string, string>()
+    const summariesChangedByRoot = new Map<string, boolean>()
 
     for (const src of ctx.sources) {
       if (!src.exists) {
@@ -273,7 +331,6 @@ export const antigravityAdapter: UsageAdapter = {
       }
 
       const dbFiles = listConversationDbs(src.path)
-      pathCounts.set(src.id, dbFiles.length)
       pathHealth.push({
         id: src.id,
         path: src.path,
@@ -284,6 +341,26 @@ export const antigravityAdapter: UsageAdapter = {
         custom: src.custom,
         fileCount: dbFiles.length
       })
+
+      if (!summariesFpByRoot.has(src.path)) {
+        const curFp = getSummariesFingerprint(src.path)
+        summariesFpByRoot.set(src.path, curFp)
+        const sumCacheKey = `ag-sum::${src.path}`
+        activeFileKeys.push(sumCacheKey)
+        const prevSumEntry = ctx.cache[sumCacheKey]
+        const changed = !prevSumEntry || (prevSumEntry.auxFingerprint ?? '') !== curFp
+        summariesChangedByRoot.set(src.path, changed)
+        if (changed) {
+          updatedCacheEntries[sumCacheKey] = {
+            mtimeMs: 0,
+            size: 0,
+            auxFingerprint: curFp,
+            sessionCount: 0,
+            buckets: [],
+            warnings: []
+          }
+        }
+      }
 
       for (const dbPath of dbFiles) {
         let stat: fs.Stats
@@ -316,7 +393,6 @@ export const antigravityAdapter: UsageAdapter = {
         if (!existing) {
           bestByConversationId.set(conversationId, candidate)
         } else {
-          // Prefer the fresher/larger DB, while preserving 'orca' origin if any copy belongs to Orca
           const mergedOrigin: UsageOrigin =
             existing.origin === 'orca' || candidate.origin === 'orca' ? 'orca' : 'external'
           const existingScore = existing.stat.size + existing.walSize
@@ -337,9 +413,28 @@ export const antigravityAdapter: UsageAdapter = {
 
     fileCount = bestByConversationId.size
 
-    // Lazily load conversation_summaries.db per root only when at least one DB in that root misses cache
     const summariesByRoot = new Map<string, Map<string, ConversationSummaryMeta>>()
     let sqliteUnavailable = false
+
+    const ensureSummariesForRoot = async (
+      rootDir: string
+    ): Promise<Map<string, ConversationSummaryMeta>> => {
+      let existing = summariesByRoot.get(rootDir)
+      if (existing) return existing
+      try {
+        existing = await readConversationSummaries(rootDir, warnings)
+      } catch (err) {
+        if (err instanceof SqliteBackendUnavailableError) {
+          if (!warnings.includes(err.message)) warnings.push(err.message)
+          sqliteUnavailable = true
+          existing = new Map()
+        } else {
+          existing = new Map()
+        }
+      }
+      summariesByRoot.set(rootDir, existing)
+      return existing
+    }
 
     for (const candidate of bestByConversationId.values()) {
       const { src, dbPath, conversationId, stat, walMtimeMs, walSize, origin } = candidate
@@ -347,16 +442,18 @@ export const antigravityAdapter: UsageAdapter = {
       activeFileKeys.push(cacheKey)
       const cached = ctx.cache[cacheKey]
 
-      if (
-        cached &&
-        cached.mtimeMs === stat.mtimeMs &&
-        cached.size === stat.size &&
-        (cached.walMtimeMs ?? 0) === walMtimeMs &&
-        (cached.walSize ?? 0) === walSize
-      ) {
-        cachedBuckets.push(...cached.buckets)
-        if (cached.sessionCount > 0) seenSessionIds.add(conversationId)
-        for (const w of cached.warnings) {
+      const fileStatsMatch =
+        Boolean(cached) &&
+        cached!.mtimeMs === stat.mtimeMs &&
+        cached!.size === stat.size &&
+        (cached!.walMtimeMs ?? 0) === walMtimeMs &&
+        (cached!.walSize ?? 0) === walSize
+
+      // Fast path: neither the DB file nor its root's conversation_summaries.db changed
+      if (fileStatsMatch && !summariesChangedByRoot.get(src.path)) {
+        cachedBuckets.push(...cached!.buckets)
+        if (cached!.sessionCount > 0) seenSessionIds.add(conversationId)
+        for (const w of cached!.warnings) {
           if (!warnings.includes(w)) warnings.push(w)
         }
         continue
@@ -364,19 +461,21 @@ export const antigravityAdapter: UsageAdapter = {
 
       if (sqliteUnavailable) continue
 
-      let summaries = summariesByRoot.get(src.path)
-      if (!summaries) {
-        try {
-          summaries = await readConversationSummaries(src.path, warnings)
-        } catch (err) {
-          if (err instanceof SqliteBackendUnavailableError) {
-            if (!warnings.includes(err.message)) warnings.push(err.message)
-            sqliteUnavailable = true
-            continue
-          }
-          summaries = new Map()
+      const summaries = await ensureSummariesForRoot(src.path)
+      if (sqliteUnavailable) continue
+
+      const summary = summaries.get(conversationId)
+      const perConvSummaryFp = summaryMetaFingerprint(summary)
+
+      // Per-conversation summary check: if conversation_summaries.db changed for another conversation,
+      // this conversation's own summary metadata is unchanged -> keep cache hit without re-parsing DB!
+      if (fileStatsMatch && (cached!.auxFingerprint ?? '') === perConvSummaryFp) {
+        cachedBuckets.push(...cached!.buckets)
+        if (cached!.sessionCount > 0) seenSessionIds.add(conversationId)
+        for (const w of cached!.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
         }
-        summariesByRoot.set(src.path, summaries)
+        continue
       }
 
       try {
@@ -387,7 +486,7 @@ export const antigravityAdapter: UsageAdapter = {
           machineId: ctx.machineId,
           platform: ctx.platform,
           env: src.env,
-          summary: summaries.get(conversationId),
+          summary,
           fallbackTimestampMs: stat.mtimeMs
         })
         allRecords.push(...parsed.records)
@@ -400,8 +499,9 @@ export const antigravityAdapter: UsageAdapter = {
           size: stat.size,
           walMtimeMs,
           walSize,
+          auxFingerprint: perConvSummaryFp,
           sessionCount: parsed.records.length > 0 ? 1 : 0,
-          buckets: recordsToCompactBuckets(parsed.records),
+          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
           warnings: parsed.warnings
         }
       } catch (err) {

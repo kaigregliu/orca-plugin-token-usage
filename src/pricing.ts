@@ -9,6 +9,13 @@ export const DEFAULT_PRICING_TABLE: PricingTable = {
     outputPer1M: 10.0,
     reasoningPer1M: 10.0
   },
+  'gemini-4-helium': {
+    inputPer1M: 1.0,
+    cacheReadPer1M: 0.1,
+    cacheWritePer1M: 0.25,
+    outputPer1M: 6.0,
+    reasoningPer1M: 6.0
+  },
   'gemini-4-carbon': {
     inputPer1M: 0.5,
     cacheReadPer1M: 0.05,
@@ -182,6 +189,22 @@ export function sanitizePricingTable(raw: unknown): PricingTable {
   return base
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function matchesModelKey(normModel: string, normKey: string): boolean {
+  if (normModel === normKey) return true
+  const boundaryRe = new RegExp(`(^|[-_/.:\\s])${escapeRegExp(normKey)}($|[-_/.:\\s])`)
+  if (boundaryRe.test(normModel)) return true
+  // Allow version suffixes directly attached to family names like "qwen3.8-flash" -> "qwen"
+  if (normKey.length >= 4 && normModel.startsWith(normKey)) {
+    const nextChar = normModel[normKey.length]
+    if (nextChar && /[0-9._:/-]/.test(nextChar)) return true
+  }
+  return false
+}
+
 export function resolveModelPricing(model: string, table: PricingTable): ModelPricing {
   const norm = model.trim().toLowerCase()
   if (!norm) return table.default ?? DEFAULT_PRICING_TABLE.default!
@@ -191,13 +214,13 @@ export function resolveModelPricing(model: string, table: PricingTable): ModelPr
     if (key.toLowerCase() === norm) return pricing
   }
 
-  // 2. Longest prefix or substring match (excluding 'default')
+  // 2. Longest token-boundary / prefix match (excluding 'default')
   let bestKey = ''
   let bestPricing: ModelPricing | undefined
   for (const [key, pricing] of Object.entries(table)) {
     if (key === 'default') continue
     const k = key.toLowerCase()
-    if (norm.startsWith(k) || norm.includes(k)) {
+    if (matchesModelKey(norm, k)) {
       if (k.length > bestKey.length) {
         bestKey = k
         bestPricing = pricing
@@ -206,14 +229,16 @@ export function resolveModelPricing(model: string, table: PricingTable): ModelPr
   }
   if (bestPricing) return bestPricing
 
-  // 3. Family heuristics
-  if (norm.includes('opus')) return table['claude-opus-4'] ?? DEFAULT_PRICING_TABLE['claude-opus-4']!
-  if (norm.includes('sonnet')) return table['claude-sonnet-4'] ?? DEFAULT_PRICING_TABLE['claude-sonnet-4']!
-  if (norm.includes('haiku')) return table['claude-haiku-4'] ?? DEFAULT_PRICING_TABLE['claude-haiku-4']!
-  if (norm.includes('flash')) return table['gemini-3.8-flash'] ?? DEFAULT_PRICING_TABLE['gemini-3.8-flash']!
-  if (norm.includes('gemini')) return table['gemini-4-neon'] ?? DEFAULT_PRICING_TABLE['gemini-4-neon']!
-  if (norm.includes('codex') || norm.includes('gpt')) return table['gpt-5'] ?? DEFAULT_PRICING_TABLE['gpt-5']!
-  if (norm.includes('kimi')) return table['kimi-for-coding'] ?? DEFAULT_PRICING_TABLE['kimi-for-coding']!
+  // 3. Family heuristics (token-boundary aware)
+  if (matchesModelKey(norm, 'opus')) return table['claude-opus-4'] ?? DEFAULT_PRICING_TABLE['claude-opus-4']!
+  if (matchesModelKey(norm, 'sonnet')) return table['claude-sonnet-4'] ?? DEFAULT_PRICING_TABLE['claude-sonnet-4']!
+  if (matchesModelKey(norm, 'haiku')) return table['claude-haiku-4'] ?? DEFAULT_PRICING_TABLE['claude-haiku-4']!
+  if (matchesModelKey(norm, 'flash')) return table['gemini-3.8-flash'] ?? DEFAULT_PRICING_TABLE['gemini-3.8-flash']!
+  if (matchesModelKey(norm, 'gemini')) return table['gemini-4-neon'] ?? DEFAULT_PRICING_TABLE['gemini-4-neon']!
+  if (matchesModelKey(norm, 'codex') || matchesModelKey(norm, 'gpt')) {
+    return table['gpt-5'] ?? DEFAULT_PRICING_TABLE['gpt-5']!
+  }
+  if (matchesModelKey(norm, 'kimi')) return table['kimi-for-coding'] ?? DEFAULT_PRICING_TABLE['kimi-for-coding']!
 
   return table.default ?? DEFAULT_PRICING_TABLE.default!
 }

@@ -143,7 +143,6 @@ export function matchWorkspaceByPath(
   const exact = enrichment.workspacesByPath.get(norm)
   if (exact) return exact
 
-  // Longest prefix match (e.g. a subdirectory inside a workspace)
   let best: OrcaWorkspaceInfo | undefined
   let bestLen = 0
   for (const [wsNorm, info] of enrichment.workspacesByPath.entries()) {
@@ -167,25 +166,30 @@ export function enrichBucketsWithOrca(
     let branch = b.branch
     let workspacePath = b.workspacePath
 
-    // Match any sessionId against Orca agent.listSessions
-    for (const sid of b.sessionIds) {
-      const orcaSession = enrichment.sessionsById.get(sid)
-      if (orcaSession) {
+    // Buckets arriving from adapters are split per-session (sessionIds.length === 1).
+    // Only mark a bucket as origin='orca' when every session in the bucket matches Orca,
+    // preventing an external CLI session sharing the same hour/project/model from being flipped.
+    if (b.sessionIds.length > 0) {
+      const matchedOrcaSessions = b.sessionIds
+        .map((sid) => enrichment.sessionsById.get(sid))
+        .filter((s): s is OrcaSessionInfo => s !== undefined)
+
+      if (matchedOrcaSessions.length === b.sessionIds.length) {
         origin = 'orca'
-        if (!branch && orcaSession.branch) branch = orcaSession.branch
-        if (orcaSession.workspaceId) {
-          const ws = enrichment.workspacesById.get(orcaSession.workspaceId)
+        const first = matchedOrcaSessions[0]!
+        if (!branch && first.branch) branch = first.branch
+        if (first.workspaceId) {
+          const ws = enrichment.workspacesById.get(first.workspaceId)
           if (ws) {
             projectName = ws.projectName
             if (!branch && ws.branch) branch = ws.branch
             if (!workspacePath && ws.path) workspacePath = ws.path
           }
         }
-        break
       }
     }
 
-    // Also enrich projectName / branch by matching workspacePath against Orca workspaces
+    // Enrich projectName / branch by matching workspacePath against Orca workspaces
     const wsByPath = matchWorkspaceByPath(workspacePath, enrichment, platform)
     if (wsByPath) {
       projectName = wsByPath.projectName
@@ -205,7 +209,7 @@ export function enrichBucketsWithOrca(
 export function buildOrcaFallbackBuckets(options: {
   enrichment: OrcaEnrichmentData
   coveredSessionIds: Set<string>
-  enabledLocalProviders: Set<LocalProviderId>
+  enabledLocalProviders?: Set<LocalProviderId>
   machineId: string
   platform: string
 }): { buckets: AggregatedBucket[]; sourceStatus: SourceStatus } {
@@ -218,11 +222,9 @@ export function buildOrcaFallbackBuckets(options: {
     // Skip if already parsed by a dedicated local adapter
     if (options.coveredSessionIds.has(s.sessionId)) continue
 
-    // If this agent has an enabled dedicated local adapter AND we want to avoid double-counting
-    // an unlinked session with a different ID format, only emit fallback for agents without a
-    // dedicated enabled adapter (e.g., opencode, muse, gemini, cursor, copilot, etc.).
-    const mappedProvider = AGENT_TO_LOCAL_PROVIDER[s.agent.toLowerCase()]
-    if (mappedProvider && options.enabledLocalProviders.has(mappedProvider)) {
+    // Unconditionally skip agents that have dedicated local adapters (antigravity, codex, kimi, claude)
+    // so disabling a local provider in Settings/UI does not get re-injected via Orca fallback.
+    if (Object.prototype.hasOwnProperty.call(AGENT_TO_LOCAL_PROVIDER, s.agent.toLowerCase())) {
       continue
     }
 
@@ -254,7 +256,7 @@ export function buildOrcaFallbackBuckets(options: {
   }
 
   return {
-    buckets: recordsToCompactBuckets(records),
+    buckets: recordsToCompactBuckets(records, { splitBySession: true }),
     sourceStatus: {
       provider: 'orca',
       label: 'Orca Session History (Fallback)',

@@ -8,6 +8,8 @@ export interface ProtoField {
 export interface DecodedAntigravityUsage {
   modelEnum?: number
   modelName: string
+  requestId?: string
+  usageFingerprint: string
   inputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
@@ -17,17 +19,29 @@ export interface DecodedAntigravityUsage {
   warnings: string[]
 }
 
+export interface DecodedAntigravityStepInfo {
+  timestampMs: number | null
+  requestId?: string
+  usageFingerprint?: string
+  hasUsageField: boolean
+}
+
 const KNOWN_MODEL_ENUMS: Record<number, string> = {
   1036: 'gemini-3.1-pro-low',
   1298: 'gemini-3.7-flash-exp-b',
   1318: 'gemini-3.8-flash',
   1322: 'gemini-3.8-flash-tiered',
+  1401: 'claude-opus-5-5-medium',
+  1427: 'gemini-4-carbon',
   1438: 'gemini-4-carbon',
   1525: 'gemini-4-hydrogen',
   1530: 'gemini-4-hydrogen-tiered-high',
   1532: 'gemini-4-neon',
+  1533: 'gemini-4-neon',
   1534: 'gemini-4-neon',
-  1535: 'gemini-4-neon-control'
+  1535: 'gemini-4-neon-control',
+  1556: 'gemini-4-helium',
+  1557: 'gemini-4-helium'
 }
 
 const KNOWN_USAGE_VARINT_FIELDS = new Set([1, 2, 3, 5, 6, 9, 10])
@@ -99,6 +113,18 @@ function decodeUtf8(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
 }
 
+function toBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64')
+}
+
+export function extractUsageRequestId(usageBytes: Uint8Array): string | undefined {
+  const { fields } = decodeProtobufFields(usageBytes)
+  const f7 = fields.find((f) => f.fieldNumber === 7 && f.wireType === 2 && f.bytes)
+  if (!f7?.bytes || f7.bytes.length === 0) return undefined
+  const id = decodeUtf8(f7.bytes).trim()
+  return id || undefined
+}
+
 export function decodeProtobufTimestampMs(bytes: Uint8Array): number | null {
   const { fields } = decodeProtobufFields(bytes)
   let seconds: number | undefined
@@ -116,16 +142,36 @@ export function decodeProtobufTimestampMs(bytes: Uint8Array): number | null {
 }
 
 export function decodeAntigravityStepTimestampMs(bytes: Uint8Array): number | null {
+  return decodeAntigravityStepInfo(bytes).timestampMs
+}
+
+export function decodeAntigravityStepInfo(bytes: Uint8Array): DecodedAntigravityStepInfo {
   const { fields } = decodeProtobufFields(bytes)
+  let timestampMs: number | null = null
   // Prefer field 8 (completedAt), fall back to field 1 (createdAt) or field 7
   for (const targetField of [8, 1, 7]) {
     const found = fields.find((f) => f.fieldNumber === targetField && f.wireType === 2 && f.bytes)
     if (found?.bytes) {
       const ts = decodeProtobufTimestampMs(found.bytes)
-      if (ts !== null) return ts
+      if (ts !== null) {
+        timestampMs = ts
+        break
+      }
     }
   }
-  return null
+
+  // Field 9 embeds the exact usage message (same bytes as gen_metadata field 1.4, including field 7 requestId)
+  const f9 = fields.find((f) => f.fieldNumber === 9 && f.wireType === 2 && f.bytes && f.bytes.length > 0)
+  if (f9?.bytes) {
+    return {
+      timestampMs,
+      requestId: extractUsageRequestId(f9.bytes),
+      usageFingerprint: toBase64(f9.bytes),
+      hasUsageField: true
+    }
+  }
+
+  return { timestampMs, hasUsageField: false }
 }
 
 export function decodeAntigravityGenMetadata(
@@ -174,8 +220,14 @@ export function decodeAntigravityGenMetadata(
   let cacheRead: number | undefined
   let thinking: number | undefined
   let visibleOutput: number | undefined
+  let requestId: string | undefined
 
   for (const uf of usage.fields) {
+    if (uf.fieldNumber === 7 && uf.wireType === 2 && uf.bytes && uf.bytes.length > 0) {
+      const id = decodeUtf8(uf.bytes).trim()
+      if (id) requestId = id
+      continue
+    }
     if (uf.wireType !== 0) continue
     const num = safeNonNegNumber(uf.varint)
     if (num === undefined) continue
@@ -224,7 +276,6 @@ export function decodeAntigravityGenMetadata(
         )
       }
     } else if (totalOutput !== undefined && thinking === undefined && visibleOutput !== totalOutput) {
-      // Some responses omit thinking when 0 or report thinking separately
       const impliedReasoning = totalOutput - visibleOutput
       if (impliedReasoning < 0) {
         warnings.push(
@@ -238,7 +289,6 @@ export function decodeAntigravityGenMetadata(
     outputTokens = 0
   }
 
-  // Skip completely empty usage blobs (no tokens at all)
   if (
     inputTokens === 0 &&
     cacheReadTokens === 0 &&
@@ -262,6 +312,8 @@ export function decodeAntigravityGenMetadata(
   return {
     modelEnum,
     modelName,
+    requestId,
+    usageFingerprint: toBase64(usageBytes),
     inputTokens,
     cacheReadTokens,
     cacheWriteTokens,
@@ -272,9 +324,6 @@ export function decodeAntigravityGenMetadata(
   }
 }
 
-/**
- * Helper to build protobuf varint + length-delimited fixtures in tests.
- */
 export function encodeVarint(value: number | bigint): Uint8Array {
   let v = typeof value === 'bigint' ? value : BigInt(value)
   const out: number[] = []

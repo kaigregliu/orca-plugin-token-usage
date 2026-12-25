@@ -1,7 +1,7 @@
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
 import type { CustomSourcePath, DiscoveredSourcePath, LocalProviderId } from './types.ts'
 
 export interface PathDiscoveryDeps {
@@ -32,23 +32,28 @@ function defaultReaddirSync(p: string): string[] {
   }
 }
 
-function defaultListWslDistros(): string[] {
-  if (process.platform !== 'win32') return []
-  try {
-    // wsl.exe prints UTF-16LE on Windows
-    const raw = execFileSync('wsl.exe', ['-l', '-q', '--running'], {
-      timeout: 2500,
-      windowsHide: true
-    })
-    const decoded =
-      raw.includes(0) ? raw.toString('utf16le') : raw.toString('utf8')
-    return decoded
-      .split(/\r?\n/)
-      .map((line) => line.replace(/\0/g, '').trim())
-      .filter((line) => line.length > 0)
-  } catch {
-    return []
-  }
+export function listRunningWslDistrosAsync(): Promise<string[]> {
+  if (process.platform !== 'win32') return Promise.resolve([])
+  return new Promise((resolve) => {
+    execFile(
+      'wsl.exe',
+      ['-l', '-q', '--running'],
+      { timeout: 2500, windowsHide: true, encoding: 'buffer' },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([])
+          return
+        }
+        const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout)
+        const decoded = buf.includes(0) ? buf.toString('utf16le') : buf.toString('utf8')
+        const distros = decoded
+          .split(/\r?\n/)
+          .map((line) => line.replace(/\0/g, '').trim())
+          .filter((line) => line.length > 0)
+        resolve(distros)
+      }
+    )
+  })
 }
 
 export function normalizePathKey(p: string, platform: NodeJS.Platform = process.platform): string {
@@ -58,6 +63,20 @@ export function normalizePathKey(p: string, platform: NodeJS.Platform = process.
 
 function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
   return platform === 'win32' ? path.win32.join(...parts) : path.posix.join(...parts)
+}
+
+export function expandLeadingTilde(
+  rawPath: string,
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === '~') return homeDir
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    const rest = trimmed.slice(2)
+    return joinForPlatform(platform, homeDir, rest)
+  }
+  return trimmed
 }
 
 export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePath[] {
@@ -70,7 +89,7 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     existsSync = fs.existsSync,
     readdirSync = defaultReaddirSync,
     isDirectory = defaultIsDirectory,
-    listWslDistros = defaultListWslDistros
+    listWslDistros = () => []
   } = deps
 
   const results: DiscoveredSourcePath[] = []
@@ -171,9 +190,9 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(agyCli)
   })
 
-  // 2. Codex: $CODEX_HOME/sessions or ~/.codex/sessions
+  // 2. Codex: $CODEX_HOME/sessions or ~/.codex/sessions (supports leading ~)
   const codexHome = env.CODEX_HOME?.trim()
-    ? env.CODEX_HOME.trim()
+    ? expandLeadingTilde(env.CODEX_HOME, homeDir, platform)
     : joinForPlatform(platform, homeDir, '.codex')
   const codexSessions = joinForPlatform(platform, codexHome, 'sessions')
   pushPath({
@@ -198,9 +217,9 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(kimiSessions)
   })
 
-  // 4. Claude Code: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects
+  // 4. Claude Code: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects (supports leading ~)
   const claudeHome = env.CLAUDE_CONFIG_DIR?.trim()
-    ? env.CLAUDE_CONFIG_DIR.trim()
+    ? expandLeadingTilde(env.CLAUDE_CONFIG_DIR, homeDir, platform)
     : joinForPlatform(platform, homeDir, '.claude')
   const claudeProjects = joinForPlatform(platform, claudeHome, 'projects')
   pushPath({
@@ -270,35 +289,40 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     }
   }
 
-  // 6. User-added custom paths
+  // 6. User-added custom paths (supports leading ~/ and ~\)
   for (const custom of customPaths) {
     if (!custom.enabled || !custom.path.trim()) continue
-    const trimmed = custom.path.trim()
-    const isWslUnc = /^\\\\(wsl\.localhost|wsl\$)\\([^\\]+)/i.exec(trimmed)
+    const expanded = expandLeadingTilde(custom.path, homeDir, platform)
+    const isWslUnc = /^\\\\(wsl\.localhost|wsl\$)\\([^\\]+)/i.exec(expanded)
     const envName = isWslUnc ? `wsl:${isWslUnc[2]}` : 'native'
     pushPath({
       provider: custom.provider,
-      path: trimmed,
-      label: custom.label?.trim() || `Custom (${path.basename(trimmed) || trimmed})`,
+      path: expanded,
+      label: custom.label?.trim() || `Custom (${path.basename(expanded) || expanded})`,
       origin: 'external',
       env: envName,
       custom: true,
-      exists: existsSync(trimmed)
+      exists: existsSync(expanded)
     })
   }
 
   return results
 }
 
-export function discoverSystemLocalPaths(
+export async function discoverSystemLocalPathsAsync(
   enableWsl: boolean,
   customPaths: CustomSourcePath[] = []
-): DiscoveredSourcePath[] {
+): Promise<DiscoveredSourcePath[]> {
+  const distros =
+    process.platform === 'win32' && enableWsl
+      ? await listRunningWslDistrosAsync()
+      : []
   return discoverLocalPaths({
     platform: process.platform,
     homeDir: os.homedir(),
     env: process.env,
     enableWsl,
-    customPaths
+    customPaths,
+    listWslDistros: () => distros
   })
 }

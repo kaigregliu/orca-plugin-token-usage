@@ -1,13 +1,16 @@
+import http from 'node:http'
 import { assert, describe, test } from 'orca/testing'
 import { buildPeerUsageResponse } from '../aggregator.ts'
 import {
   type CachedPeerSnapshot,
   parseOrcaEnvironmentsJson,
   pullRemotePeers,
-  testPeerConnection
+  testPeerConnection,
+  validateAndSanitizePeerUsageResponse
 } from '../peer-client.ts'
-import { PeerHttpServer } from '../peer-server.ts'
+import { PeerHttpServer, normalizeBindHost } from '../peer-server.ts'
 import type { AggregatedBucket } from '../types.ts'
+import { deduplicateRemoteMachineBuckets, validateRemotePeer } from '../worker.ts'
 
 describe('Peer HTTP server & client', () => {
   test('enforces Bearer token auth, refuses non-loopback without token, serves /v1/meta & /v1/usage, and caches offline peers', async () => {
@@ -170,5 +173,123 @@ describe('Peer HTTP server & client', () => {
     assert.equal(discovered[0]!.name, 'mac-mini')
     assert.equal(discovered[0]!.hostPlatform, 'darwin')
     assert.equal(discovered[0]!.suggestedBaseUrl, 'http://100.64.0.10:17831')
+  })
+
+  test('rejects malformed peer buckets, oversized responses, non-HTTP(S) URLs, and deduplicates duplicate remote machineIds', async () => {
+    // 1. Malformed bucket validation (missing sessionIds / NaN / invalid provider)
+    assert.equal(
+      validateAndSanitizePeerUsageResponse({
+        machineId: 'm-bad',
+        alias: 'Bad',
+        platform: 'linux',
+        buckets: [{ day: '2026-12-20', hour: 10, provider: 'codex', origin: 'orca', model: 'gpt-5', inputTokens: 100 }]
+      }),
+      null
+    )
+    assert.equal(
+      validateAndSanitizePeerUsageResponse({
+        machineId: 'm-bad',
+        alias: 'Bad',
+        platform: 'linux',
+        buckets: [
+          {
+            day: '2026-12-20',
+            hour: 10,
+            provider: 'codex',
+            origin: 'orca',
+            model: 'gpt-5',
+            sessionIds: ['s1'],
+            inputTokens: -5,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            turns: 1,
+            firstTimestampMs: 1,
+            lastTimestampMs: 1
+          }
+        ]
+      }),
+      null
+    )
+
+    // 2. Non-HTTP(S) URL schemes rejected in validateRemotePeer & pullRemotePeers
+    assert.equal(validateRemotePeer({ id: 'x', name: 'Bad', baseUrl: 'file:///etc/passwd', enabled: true }), null)
+    const nonHttpSync = await pullRemotePeers({
+      peers: [{ id: 'p-bad', name: 'Bad', baseUrl: 'ftp://127.0.0.1:21', enabled: true }],
+      token: 'tok',
+      storage: { async getCached() { return null }, async setCached() {} }
+    })
+    assert.equal(nonHttpSync.statuses[0]!.status, 'error')
+    assert.ok(nonHttpSync.statuses[0]!.error?.includes('http://'))
+
+    // 3. Oversized HTTP response rejected by maxBytes cap
+    const bigServer = http.createServer((_req, res) => {
+      const payload = JSON.stringify({ machineId: 'm', alias: 'a', platform: 'linux', padding: 'x'.repeat(2048), buckets: [] })
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+      res.end(payload)
+    })
+    await new Promise<void>((resolve) => bigServer.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const addr = bigServer.address() as { port: number }
+      const oversized = await pullRemotePeers({
+        peers: [{ id: 'p-big', name: 'Big', baseUrl: `http://127.0.0.1:${addr.port}`, enabled: true }],
+        token: 'tok',
+        maxBytes: 512,
+        storage: { async getCached() { return null }, async setCached() {} }
+      })
+      assert.equal(oversized.statuses[0]!.status, 'offline')
+      assert.ok(oversized.statuses[0]!.error?.includes('maximum size limit'))
+    } finally {
+      await new Promise<void>((resolve) => bigServer.close(() => resolve()))
+    }
+
+    // 4. Duplicate remote machineId deduplication prefers online and newest lastSyncedAt
+    const deduped = deduplicateRemoteMachineBuckets({
+      localMachine: { machineId: 'local-1', alias: 'Win', platform: 'win32', isLocal: true, status: 'online', lastSyncedAt: 100 },
+      localBuckets: [],
+      peerStatuses: [
+        { id: 'p1', name: 'Mac LAN', baseUrl: 'http://192.168.1.2:17831', enabled: true, status: 'offline', lastSyncedAt: 500 },
+        { id: 'p2', name: 'Mac Tailscale', baseUrl: 'http://100.64.0.10:17831', enabled: true, status: 'online', lastSyncedAt: 400 }
+      ],
+      peerSnapshots: [
+        { peerId: 'p1', machineId: 'mac-dup', alias: 'Mac LAN', platform: 'darwin', lastSyncedAt: 500, buckets: [] },
+        { peerId: 'p2', machineId: 'mac-dup', alias: 'Mac Tailscale', platform: 'darwin', lastSyncedAt: 400, buckets: [] }
+      ]
+    })
+    assert.equal(deduped.length, 2)
+    assert.equal(deduped[1]!.machine.alias, 'Mac Tailscale')
+    assert.equal(deduped[1]!.machine.status, 'online')
+  })
+
+  test('PeerHttpServer normalizes bracketed IPv6 host and returns 500 when provider throws', async () => {
+    assert.equal(normalizeBindHost('[::1]'), '::1')
+    const throwingServer = new PeerHttpServer({
+      getMeta() {
+        throw new Error('meta-failure')
+      },
+      getUsage() {
+        throw new Error('usage-failure')
+      }
+    })
+    try {
+      const st = await throwingServer.reconfigure({
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        token: 'tok-500'
+      })
+      assert.equal(st.state, 'listening')
+      const rMeta = await fetch(`http://127.0.0.1:${st.port}/v1/meta`, {
+        headers: { Authorization: 'Bearer tok-500' }
+      })
+      assert.equal(rMeta.status, 500)
+      const rUsage = await fetch(`http://127.0.0.1:${st.port}/v1/usage`, {
+        headers: { Authorization: 'Bearer tok-500' }
+      })
+      assert.equal(rUsage.status, 500)
+    } finally {
+      await throwingServer.stop()
+    }
   })
 })

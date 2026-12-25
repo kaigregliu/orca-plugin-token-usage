@@ -14,7 +14,7 @@ import {
   enrichBucketsWithOrca,
   fetchOrcaEnrichment
 } from './adapters/orca-fallback.ts'
-import { discoverSystemLocalPaths } from './paths.ts'
+import { discoverSystemLocalPathsAsync } from './paths.ts'
 import { estimateCostUsd } from './pricing.ts'
 import type {
   AggregatedBucket,
@@ -99,7 +99,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
 
   const discovered =
     options.discoveredPaths ??
-    discoverSystemLocalPaths(settings.enableWslScan, settings.customPaths)
+    (await discoverSystemLocalPathsAsync(settings.enableWslScan, settings.customPaths))
 
   const enabledLocalProviders = new Set<LocalProviderId>()
   const sources: SourceStatus[] = []
@@ -185,7 +185,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       }
     }
 
-    const freshBuckets = recordsToCompactBuckets(res.records)
+    const freshBuckets = recordsToCompactBuckets(res.records, { splitBySession: true })
     const combined = [...res.cachedBuckets, ...freshBuckets]
     for (const b of combined) {
       rawBuckets.push(b)

@@ -1,4 +1,6 @@
+import fs from 'node:fs'
 import path from 'node:path'
+import { normalizePathKey } from '../paths.ts'
 import type {
   AggregatedBucket,
   DiscoveredSourcePath,
@@ -12,6 +14,7 @@ export interface CachedFileEntry {
   size: number
   walMtimeMs?: number
   walSize?: number
+  auxFingerprint?: string
   sessionCount: number
   buckets: AggregatedBucket[]
   warnings: string[]
@@ -44,6 +47,27 @@ export interface UsageAdapter {
   scan(ctx: AdapterScanContext): Promise<AdapterScanResult>
 }
 
+export function canonicalizeFilePath(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  try {
+    const real = fs.realpathSync(filePath)
+    return normalizePathKey(real, platform)
+  } catch {
+    return normalizePathKey(path.resolve(filePath), platform)
+  }
+}
+
+export function fileStatFingerprint(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return '0:0'
+  }
+}
+
 export function toUtcDayHour(timestampMs: number): { day: string; hour: number } {
   const d = new Date(timestampMs)
   if (Number.isNaN(d.getTime())) {
@@ -67,7 +91,11 @@ export function inferProjectNameFromPath(workspacePath?: string): string {
   return base || 'Unassigned'
 }
 
-export function recordsToCompactBuckets(records: UsageRecord[]): AggregatedBucket[] {
+export function recordsToCompactBuckets(
+  records: UsageRecord[],
+  options?: { splitBySession?: boolean }
+): AggregatedBucket[] {
+  const splitBySession = options?.splitBySession ?? true
   const deduped = new Map<string, UsageRecord>()
   for (const r of records) {
     deduped.set(r.dedupKey, r)
@@ -79,7 +107,7 @@ export function recordsToCompactBuckets(records: UsageRecord[]): AggregatedBucke
     const isSubagent = Boolean(r.parentSessionId)
     const projectName = r.projectName || inferProjectNameFromPath(r.workspacePath)
     const granularity = r.granularity ?? 'turn'
-    const key = [
+    const keyParts = [
       day,
       hour,
       r.provider,
@@ -90,7 +118,11 @@ export function recordsToCompactBuckets(records: UsageRecord[]): AggregatedBucke
       projectName,
       r.branch ?? '',
       granularity
-    ].join('|')
+    ]
+    if (splitBySession) {
+      keyParts.push(r.sessionId)
+    }
+    const key = keyParts.join('|')
 
     let bucket = map.get(key)
     if (!bucket) {

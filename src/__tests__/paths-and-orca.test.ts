@@ -5,8 +5,8 @@ import {
   enrichBucketsWithOrca
 } from '../adapters/orca-fallback.ts'
 import { buildDashboardSnapshot, buildExportData } from '../aggregator.ts'
-import { discoverLocalPaths } from '../paths.ts'
-import { cloneDefaultPricing } from '../pricing.ts'
+import { discoverLocalPaths, expandLeadingTilde } from '../paths.ts'
+import { cloneDefaultPricing, resolveModelPricing } from '../pricing.ts'
 import type { AggregatedBucket, PluginSettingsState } from '../types.ts'
 
 describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
@@ -307,5 +307,167 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
     const csv = buildExportData(snap, 'csv')
     assert.ok(csv.content.includes('gpt-6.3-astra'))
     assert.ok(csv.content.includes('opencode (Orca summary)'))
+  })
+
+  test('Orca fallback never re-injects disabled local providers and enrichBucketsWithOrca never flips external sessions', () => {
+    const enrichment: OrcaEnrichmentData = {
+      workspacesById: new Map(),
+      workspacesByPath: new Map(),
+      sessionsById: new Map([
+        [
+          'codex-orca-sess',
+          {
+            sessionId: 'codex-orca-sess',
+            agent: 'codex',
+            workspaceId: null,
+            hostId: 'local',
+            branch: null,
+            createdAt: 1797760000000,
+            updatedAt: 1797760800000,
+            messageCount: 3,
+            totalTokens: 9000,
+            running: false
+          }
+        ],
+        [
+          'claude-disabled-sess',
+          {
+            sessionId: 'claude-disabled-sess',
+            agent: 'claude',
+            workspaceId: null,
+            hostId: 'local',
+            branch: null,
+            createdAt: 1797760000000,
+            updatedAt: 1797760800000,
+            messageCount: 2,
+            totalTokens: 7000,
+            running: false
+          }
+        ],
+        [
+          'muse-sess',
+          {
+            sessionId: 'muse-sess',
+            agent: 'muse',
+            workspaceId: null,
+            hostId: 'local',
+            branch: null,
+            createdAt: 1797760000000,
+            updatedAt: 1797760800000,
+            messageCount: 2,
+            totalTokens: 4000,
+            running: false
+          }
+        ]
+      ]),
+      sessions: [
+        {
+          sessionId: 'codex-orca-sess',
+          agent: 'codex',
+          workspaceId: null,
+          hostId: 'local',
+          branch: null,
+          createdAt: 1797760000000,
+          updatedAt: 1797760800000,
+          messageCount: 3,
+          totalTokens: 9000,
+          running: false
+        },
+        {
+          sessionId: 'claude-disabled-sess',
+          agent: 'claude',
+          workspaceId: null,
+          hostId: 'local',
+          branch: null,
+          createdAt: 1797760000000,
+          updatedAt: 1797760800000,
+          messageCount: 2,
+          totalTokens: 7000,
+          running: false
+        },
+        {
+          sessionId: 'muse-sess',
+          agent: 'muse',
+          workspaceId: null,
+          hostId: 'local',
+          branch: null,
+          createdAt: 1797760000000,
+          updatedAt: 1797760800000,
+          messageCount: 2,
+          totalTokens: 4000,
+          running: false
+        }
+      ],
+      warnings: []
+    }
+
+    // Even when ALL dedicated local providers are disabled, codex and claude MUST NOT appear in Orca fallback
+    const fallback = buildOrcaFallbackBuckets({
+      enrichment,
+      coveredSessionIds: new Set(),
+      enabledLocalProviders: new Set(),
+      machineId: 'm1',
+      platform: 'darwin'
+    })
+    assert.equal(fallback.buckets.length, 1)
+    assert.equal(fallback.buckets[0]!.model, 'muse (Orca summary)')
+
+    // Separate per-session buckets in same hour/project/model: Orca session flips to 'orca', external stays 'external'
+    const baseBucket = {
+      day: '2026-12-20',
+      hour: 10,
+      provider: 'codex' as const,
+      model: 'gpt-6.3-astra',
+      origin: 'external' as const,
+      env: 'native',
+      isSubagent: false,
+      projectName: 'demo',
+      granularity: 'turn' as const,
+      inputTokens: 1000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+      reasoningTokens: 0,
+      turns: 1,
+      firstTimestampMs: 1797760000000,
+      lastTimestampMs: 1797760800000
+    }
+    const enriched = enrichBucketsWithOrca(
+      [
+        { ...baseBucket, sessionIds: ['codex-orca-sess'] },
+        { ...baseBucket, sessionIds: ['codex-external-cli-sess'] },
+        { ...baseBucket, sessionIds: ['codex-orca-sess', 'codex-external-cli-sess'] }
+      ],
+      enrichment,
+      'darwin'
+    )
+    assert.equal(enriched[0]!.origin, 'orca')
+    assert.equal(enriched[1]!.origin, 'external')
+    assert.equal(enriched[2]!.origin, 'external')
+  })
+
+  test('expands leading ~/ and ~\\ in env vars and custom paths, and enforces pricing token boundaries', () => {
+    assert.equal(expandLeadingTilde('~/custom/codex', '/Users/kai', 'darwin'), '/Users/kai/custom/codex')
+    assert.equal(expandLeadingTilde('~\\custom\\claude', 'C:\\Users\\alice', 'win32'), 'C:\\Users\\alice\\custom\\claude')
+
+    const discovered = discoverLocalPaths({
+      platform: 'darwin',
+      homeDir: '/Users/kai',
+      env: { CODEX_HOME: '~/alt-codex', CLAUDE_CONFIG_DIR: '~/alt-claude' },
+      enableWsl: false,
+      customPaths: [{ id: 'c1', provider: 'kimi', path: '~/alt-kimi/sessions', enabled: true }],
+      existsSync: () => true,
+      isDirectory: () => false,
+      readdirSync: () => []
+    })
+    assert.ok(discovered.some((d) => d.provider === 'codex' && d.path === '/Users/kai/alt-codex/sessions'))
+    assert.ok(discovered.some((d) => d.provider === 'claude' && d.path === '/Users/kai/alt-claude/projects'))
+    assert.ok(discovered.some((d) => d.provider === 'kimi' && d.path === '/Users/kai/alt-kimi/sessions'))
+
+    // Pricing boundary: "pro3" must NOT match "o3"; "o3-mini" MUST match "o3"; "gemini-4-helium" resolves to helium
+    const pricing = cloneDefaultPricing()
+    assert.equal(resolveModelPricing('pro3', pricing).inputPer1M, pricing.default!.inputPer1M)
+    assert.equal(resolveModelPricing('o3-mini', pricing).inputPer1M, pricing.o3!.inputPer1M)
+    assert.equal(resolveModelPricing('gemini-4-helium', pricing).inputPer1M, pricing['gemini-4-helium']!.inputPer1M)
   })
 })

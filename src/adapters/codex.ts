@@ -12,6 +12,7 @@ import {
   type AdapterScanResult,
   type CachedFileEntry,
   type UsageAdapter,
+  canonicalizeFilePath,
   inferProjectNameFromPath,
   recordsToCompactBuckets
 } from './index.ts'
@@ -55,6 +56,19 @@ function toNonNegInt(val: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
 }
 
+function extractParentThreadId(payload: Record<string, unknown>): string | undefined {
+  const source = payload.source
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined
+  const subagent = (source as Record<string, unknown>).subagent
+  if (!subagent || typeof subagent !== 'object' || Array.isArray(subagent)) return undefined
+  const threadSpawn = (subagent as Record<string, unknown>).thread_spawn
+  if (!threadSpawn || typeof threadSpawn !== 'object' || Array.isArray(threadSpawn)) {
+    return undefined
+  }
+  const parentId = (threadSpawn as Record<string, unknown>).parent_thread_id
+  return typeof parentId === 'string' && parentId.trim() ? parentId.trim() : undefined
+}
+
 export async function parseCodexRolloutFile(options: {
   filePath: string
   origin: UsageOrigin
@@ -68,6 +82,8 @@ export async function parseCodexRolloutFile(options: {
   const fallbackSessionId = path.basename(options.filePath, '.jsonl')
 
   let sessionId = fallbackSessionId
+  let parentSessionId: string | undefined
+  let seenFirstSessionMeta = false
   let workspacePath: string | undefined
   let branch: string | undefined
   let currentModel = 'codex-unknown'
@@ -96,14 +112,20 @@ export async function parseCodexRolloutFile(options: {
         : null) as Record<string, unknown> | null
 
       if (type === 'session_meta' && payload) {
-        const id =
-          (typeof payload.id === 'string' && payload.id.trim()) ||
-          (typeof payload.session_id === 'string' && payload.session_id.trim())
-        if (id) sessionId = id
-        if (typeof payload.cwd === 'string' && payload.cwd.trim()) {
+        // Capture sessionId and subagent parentSessionId ONLY from the first session_meta line.
+        // Forked subagent rollouts emit a second session_meta carrying the parent's metadata.
+        if (!seenFirstSessionMeta) {
+          seenFirstSessionMeta = true
+          const id =
+            (typeof payload.id === 'string' && payload.id.trim()) ||
+            (typeof payload.session_id === 'string' && payload.session_id.trim())
+          if (id) sessionId = id
+          parentSessionId = extractParentThreadId(payload)
+        }
+        if (!workspacePath && typeof payload.cwd === 'string' && payload.cwd.trim()) {
           workspacePath = payload.cwd.trim()
         }
-        if (payload.git && typeof payload.git === 'object') {
+        if (!branch && payload.git && typeof payload.git === 'object') {
           const gitObj = payload.git as Record<string, unknown>
           if (typeof gitObj.branch === 'string' && gitObj.branch.trim()) {
             branch = gitObj.branch.trim()
@@ -152,9 +174,12 @@ export async function parseCodexRolloutFile(options: {
         const rawOutput = toNonNegInt(last.output_tokens)
         const reasoningTokens = toNonNegInt(last.reasoning_output_tokens)
 
-        // OpenAI/Codex reports input_tokens inclusive of cached_input_tokens, and output_tokens inclusive of reasoning_output_tokens
         const inputTokens = Math.max(0, rawInput - cacheReadTokens - cacheWriteTokens)
-        const outputTokens = Math.max(0, rawOutput - reasoningTokens)
+        // Subtract reasoning from rawOutput only when output_tokens includes reasoning (default true unless explicitly false)
+        const outputIncludesReasoning = info.last_usage_includes_reasoning !== false
+        const outputTokens = outputIncludesReasoning
+          ? Math.max(0, rawOutput - reasoningTokens)
+          : rawOutput
 
         if (
           inputTokens === 0 &&
@@ -180,6 +205,7 @@ export async function parseCodexRolloutFile(options: {
           platform: options.platform,
           env: options.env,
           sessionId,
+          parentSessionId,
           workspacePath,
           projectName: inferProjectNameFromPath(workspacePath),
           branch,
@@ -221,7 +247,13 @@ export const codexAdapter: UsageAdapter = {
     const pathHealth: SourcePathHealth[] = []
     const warnings: string[] = []
     const seenSessionIds = new Set<string>()
-    let fileCount = 0
+    const platform = ctx.platform as NodeJS.Platform
+
+    // Canonicalize and deduplicate candidate files across overlapping default/custom sources
+    const candidatesByCanon = new Map<
+      string,
+      { filePath: string; src: (typeof ctx.sources)[number] }
+    >()
 
     for (const src of ctx.sources) {
       if (!src.exists) {
@@ -249,56 +281,64 @@ export const codexAdapter: UsageAdapter = {
         custom: src.custom,
         fileCount: files.length
       })
-      fileCount += files.length
 
       for (const filePath of files) {
-        let stat: fs.Stats
-        try {
-          stat = fs.statSync(filePath)
-        } catch {
-          continue
+        const canon = canonicalizeFilePath(filePath, platform)
+        if (!candidatesByCanon.has(canon)) {
+          candidatesByCanon.set(canon, { filePath, src })
         }
+      }
+    }
 
-        const cacheKey = `codex::${filePath}`
-        activeFileKeys.push(cacheKey)
-        const cached = ctx.cache[cacheKey]
-        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-          cachedBuckets.push(...cached.buckets)
-          for (const b of cached.buckets) {
-            for (const sid of b.sessionIds) seenSessionIds.add(sid)
-          }
-          for (const w of cached.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          continue
-        }
+    const fileCount = candidatesByCanon.size
 
-        try {
-          const parsed = await parseCodexRolloutFile({
-            filePath,
-            origin: src.origin,
-            machineId: ctx.machineId,
-            platform: ctx.platform,
-            env: src.env,
-            fallbackTimestampMs: stat.mtimeMs
-          })
-          allRecords.push(...parsed.records)
-          if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
-          for (const w of parsed.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          updatedCacheEntries[cacheKey] = {
-            mtimeMs: stat.mtimeMs,
-            size: stat.size,
-            sessionCount: parsed.records.length > 0 ? 1 : 0,
-            buckets: recordsToCompactBuckets(parsed.records),
-            warnings: parsed.warnings
-          }
-        } catch (err) {
-          warnings.push(
-            `Codex file parse failed (${path.basename(filePath)}): ${err instanceof Error ? err.message : String(err)}`
-          )
+    for (const [canon, { filePath, src }] of candidatesByCanon.entries()) {
+      let stat: fs.Stats
+      try {
+        stat = fs.statSync(filePath)
+      } catch {
+        continue
+      }
+
+      const cacheKey = `codex::${canon}`
+      activeFileKeys.push(cacheKey)
+      const cached = ctx.cache[cacheKey]
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        cachedBuckets.push(...cached.buckets)
+        for (const b of cached.buckets) {
+          for (const sid of b.sessionIds) seenSessionIds.add(sid)
         }
+        for (const w of cached.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
+        }
+        continue
+      }
+
+      try {
+        const parsed = await parseCodexRolloutFile({
+          filePath,
+          origin: src.origin,
+          machineId: ctx.machineId,
+          platform: ctx.platform,
+          env: src.env,
+          fallbackTimestampMs: stat.mtimeMs
+        })
+        allRecords.push(...parsed.records)
+        if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
+        for (const w of parsed.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
+        }
+        updatedCacheEntries[cacheKey] = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          sessionCount: parsed.records.length > 0 ? 1 : 0,
+          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
+          warnings: parsed.warnings
+        }
+      } catch (err) {
+        warnings.push(
+          `Codex file parse failed (${path.basename(filePath)}): ${err instanceof Error ? err.message : String(err)}`
+        )
       }
     }
 

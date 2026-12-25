@@ -11,6 +11,8 @@ const state = {
   lastGeneratedToken: '',
   peerTestFeedback: {},
   discoveredPeers: [],
+  dirtyServerForm: false,
+  dirtyPricingTable: false,
   toastTimer: null
 }
 
@@ -69,7 +71,7 @@ function setLoading(loading) {
   $('btnRefresh').disabled = loading
 }
 
-async function fetchDashboard(forceRefresh = false, forceFull = false) {
+async function fetchDashboard(forceRefresh = false, forceFull = false, isBackgroundUpdate = false) {
   setLoading(true)
   try {
     const snap = forceRefresh
@@ -79,7 +81,7 @@ async function fetchDashboard(forceRefresh = false, forceFull = false) {
         })
       : await orca.plugin.request('usage.getDashboard', state.query)
     state.snapshot = snap
-    renderAll()
+    renderAll({ preserveInputs: isBackgroundUpdate })
   } catch (err) {
     showToast(`Failed to load usage: ${err?.message || err}`, true)
   } finally {
@@ -87,7 +89,7 @@ async function fetchDashboard(forceRefresh = false, forceFull = false) {
   }
 }
 
-function renderAll() {
+function renderAll(options = {}) {
   const snap = state.snapshot
   if (!snap) return
 
@@ -101,7 +103,7 @@ function renderAll() {
   renderDistribution(snap)
   renderProviders(snap)
   renderProjects(snap)
-  renderSourcesAndPeers(snap)
+  renderSourcesAndPeers(snap, options)
 }
 
 function renderFilters(snap) {
@@ -444,7 +446,12 @@ function renderProjects(snap) {
   `
 }
 
-function renderSourcesAndPeers(snap) {
+function isFocusedInside(el) {
+  return Boolean(el && document.activeElement && el.contains(document.activeElement))
+}
+
+function renderSourcesAndPeers(snap, options = {}) {
+  const preserveInputs = Boolean(options.preserveInputs)
   // WSL toggle (only on Windows)
   const wslRow = $('wslRow')
   wslRow.classList.toggle('hidden', !snap.isWindows)
@@ -508,13 +515,23 @@ function renderSourcesAndPeers(snap) {
           )
           .join('')
 
-  // Peer HTTP server
+  // Peer HTTP server (do not overwrite unsaved/focused inputs during background updates)
   const ps = snap.peerServer
-  $('inputMachineAlias').value = snap.settings.machineAlias || ''
+  const serverFields = [
+    $('inputMachineAlias'),
+    $('inputPeerHost'),
+    $('inputPeerPort'),
+    $('peerServerEnabled')
+  ]
+  const editingServer =
+    state.dirtyServerForm || serverFields.some((el) => el && el === document.activeElement)
+  if (!preserveInputs || !editingServer) {
+    $('inputMachineAlias').value = snap.settings.machineAlias || ''
+    $('inputPeerHost').value = snap.settings.peerServerHost || '127.0.0.1'
+    $('inputPeerPort').value = String(snap.settings.peerServerPort || 17831)
+    $('peerServerEnabled').checked = Boolean(snap.settings.peerServerEnabled)
+  }
   $('labelMachineId').textContent = snap.localMachine.machineId
-  $('inputPeerHost').value = snap.settings.peerServerHost || '127.0.0.1'
-  $('inputPeerPort').value = String(snap.settings.peerServerPort || 17831)
-  $('peerServerEnabled').checked = Boolean(snap.settings.peerServerEnabled)
 
   const badge = $('peerServerBadge')
   if (ps.state === 'listening') {
@@ -606,11 +623,13 @@ function renderSourcesAndPeers(snap) {
           })
           .join('')
 
-  // Pricing table
-  const pricingEntries = Object.entries(snap.pricing || {}).sort(([a], [b]) =>
-    a === 'default' ? 1 : b === 'default' ? -1 : a.localeCompare(b)
-  )
-  $('pricingTableWrap').innerHTML = `
+  // Pricing table (preserve unsaved or focused pricing rate inputs during background updates)
+  const pricingWrap = $('pricingTableWrap')
+  if (!preserveInputs || (!state.dirtyPricingTable && !isFocusedInside(pricingWrap))) {
+    const pricingEntries = Object.entries(snap.pricing || {}).sort(([a], [b]) =>
+      a === 'default' ? 1 : b === 'default' ? -1 : a.localeCompare(b)
+    )
+    pricingWrap.innerHTML = `
     <table class="data-table">
       <thead>
         <tr>
@@ -638,6 +657,7 @@ function renderSourcesAndPeers(snap) {
       </tbody>
     </table>
   `
+  }
 }
 
 function switchTab(tab) {
@@ -769,6 +789,19 @@ function wireEvents() {
     }
   })
 
+  for (const id of ['inputMachineAlias', 'inputPeerHost', 'inputPeerPort', 'peerServerEnabled']) {
+    $(id).addEventListener('input', () => {
+      state.dirtyServerForm = true
+    })
+    $(id).addEventListener('change', () => {
+      state.dirtyServerForm = true
+    })
+  }
+
+  $('pricingTableWrap').addEventListener('input', () => {
+    state.dirtyPricingTable = true
+  })
+
   $('btnSaveServer').addEventListener('click', async () => {
     try {
       await orca.plugin.request('peer.updateServer', {
@@ -777,6 +810,7 @@ function wireEvents() {
         host: $('inputPeerHost').value.trim() || '127.0.0.1',
         port: Number($('inputPeerPort').value) || 17831
       })
+      state.dirtyServerForm = false
       await fetchDashboard(false)
       showToast('Saved Peer HTTP server settings')
     } catch (err) {
@@ -839,19 +873,23 @@ function wireEvents() {
   $('discoveredPeersBox').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('.add-discovered-peer')
     if (!btn || !state.snapshot) return
-    const next = [
-      ...(state.snapshot.settings.remotePeers || []),
-      {
-        id: `peer-${Date.now()}`,
-        name: btn.dataset.name,
-        baseUrl: btn.dataset.url,
-        enabled: true
-      }
-    ]
-    await orca.plugin.request('peer.saveRemotes', { peers: next })
-    state.discoveredPeers = state.discoveredPeers.filter((p) => p.suggestedBaseUrl !== btn.dataset.url)
-    await fetchDashboard(false)
-    showToast(`Added peer ${btn.dataset.name}`)
+    try {
+      const next = [
+        ...(state.snapshot.settings.remotePeers || []),
+        {
+          id: `peer-${Date.now()}`,
+          name: btn.dataset.name,
+          baseUrl: btn.dataset.url,
+          enabled: true
+        }
+      ]
+      await orca.plugin.request('peer.saveRemotes', { peers: next })
+      state.discoveredPeers = state.discoveredPeers.filter((p) => p.suggestedBaseUrl !== btn.dataset.url)
+      await fetchDashboard(false)
+      showToast(`Added peer ${btn.dataset.name}`)
+    } catch (err) {
+      showToast(`Failed to add discovered peer: ${err?.message || err}`, true)
+    }
   })
 
   $('addPeerForm').addEventListener('submit', async (ev) => {
@@ -879,38 +917,51 @@ function wireEvents() {
     if (!state.snapshot) return
     const removeBtn = ev.target.closest('.remove-peer-btn')
     if (removeBtn) {
-      const next = (state.snapshot.settings.remotePeers || []).filter(
-        (p) => p.id !== removeBtn.dataset.id
-      )
-      await orca.plugin.request('peer.saveRemotes', { peers: next })
-      await fetchDashboard(false)
-      showToast('Removed peer')
+      try {
+        const next = (state.snapshot.settings.remotePeers || []).filter(
+          (p) => p.id !== removeBtn.dataset.id
+        )
+        await orca.plugin.request('peer.saveRemotes', { peers: next })
+        await fetchDashboard(false)
+        showToast('Removed peer')
+      } catch (err) {
+        showToast(`Failed to remove peer: ${err?.message || err}`, true)
+      }
       return
     }
     const testBtn = ev.target.closest('.test-peer-btn')
     if (testBtn) {
       const id = testBtn.dataset.id
       state.peerTestFeedback[id] = 'Testing…'
-      renderSourcesAndPeers(state.snapshot)
-      const res = await orca.plugin.request('peer.testConnection', {
-        baseUrl: testBtn.dataset.url,
-        peerId: id
-      })
-      state.peerTestFeedback[id] = res.ok
-        ? `Connected to ${res.meta?.alias || 'peer'} (${res.meta?.platform}) in ${res.latencyMs}ms`
-        : `Failed: ${res.error || 'Unreachable'}`
-      renderSourcesAndPeers(state.snapshot)
+      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
+      try {
+        const res = await orca.plugin.request('peer.testConnection', {
+          baseUrl: testBtn.dataset.url,
+          peerId: id
+        })
+        state.peerTestFeedback[id] = res.ok
+          ? `Connected to ${res.meta?.alias || 'peer'} (${res.meta?.platform}) in ${res.latencyMs}ms`
+          : `Failed: ${res.error || 'Unreachable'}`
+      } catch (err) {
+        state.peerTestFeedback[id] = `Failed: ${err?.message || err}`
+        showToast(`Peer connection test failed: ${err?.message || err}`, true)
+      }
+      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
     }
   })
 
   $('remotePeersList').addEventListener('change', async (ev) => {
     const toggle = ev.target.closest('.peer-enable-toggle')
     if (!toggle || !state.snapshot) return
-    const next = (state.snapshot.settings.remotePeers || []).map((p) =>
-      p.id === toggle.dataset.id ? { ...p, enabled: toggle.checked } : p
-    )
-    await orca.plugin.request('peer.saveRemotes', { peers: next })
-    await fetchDashboard(false)
+    try {
+      const next = (state.snapshot.settings.remotePeers || []).map((p) =>
+        p.id === toggle.dataset.id ? { ...p, enabled: toggle.checked } : p
+      )
+      await orca.plugin.request('peer.saveRemotes', { peers: next })
+      await fetchDashboard(false)
+    } catch (err) {
+      showToast(`Failed to update peer toggle: ${err?.message || err}`, true)
+    }
   })
 
   $('btnSavePricing').addEventListener('click', async () => {
@@ -925,6 +976,7 @@ function wireEvents() {
     }
     try {
       await orca.plugin.request('pricing.save', { pricing: table })
+      state.dirtyPricingTable = false
       await fetchDashboard(false)
       showToast('Saved model pricing rates')
     } catch (err) {
@@ -935,6 +987,7 @@ function wireEvents() {
   $('btnResetPricing').addEventListener('click', async () => {
     try {
       await orca.plugin.request('pricing.reset')
+      state.dirtyPricingTable = false
       await fetchDashboard(false)
       showToast('Reset model pricing to defaults')
     } catch (err) {
@@ -947,32 +1000,36 @@ function wireEvents() {
     if (!state.snapshot) return
     const model = $('newPricingModel').value.trim()
     if (!model) return
-    const next = {
-      ...state.snapshot.pricing,
-      [model]: {
-        inputPer1M: 1.0,
-        cacheReadPer1M: 0.1,
-        cacheWritePer1M: 0.25,
-        outputPer1M: 4.0,
-        reasoningPer1M: 4.0
+    try {
+      const next = {
+        ...state.snapshot.pricing,
+        [model]: {
+          inputPer1M: 1.0,
+          cacheReadPer1M: 0.1,
+          cacheWritePer1M: 0.25,
+          outputPer1M: 4.0,
+          reasoningPer1M: 4.0
+        }
       }
+      await orca.plugin.request('pricing.save', { pricing: next })
+      $('newPricingModel').value = ''
+      state.dirtyPricingTable = false
+      await fetchDashboard(false)
+      showToast(`Added pricing rule for ${model}`)
+    } catch (err) {
+      showToast(`Failed to add pricing model: ${err?.message || err}`, true)
     }
-    await orca.plugin.request('pricing.save', { pricing: next })
-    $('newPricingModel').value = ''
-    await fetchDashboard(false)
-    showToast(`Added pricing rule for ${model}`)
   })
 }
 
 function initOrcaBridge() {
   orca.on('theme', () => {
-    // CSS variables and html.light/html.dark update automatically; re-render SVG if needed
-    if (state.snapshot) renderAll()
+    if (state.snapshot) renderAll({ preserveInputs: true })
   })
 
   orca.plugin.on('usage.updated', () => {
     if (!state.loading) {
-      void fetchDashboard(false)
+      void fetchDashboard(false, false, true)
     }
   })
 

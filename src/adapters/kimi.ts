@@ -13,6 +13,8 @@ import {
   type AdapterScanResult,
   type CachedFileEntry,
   type UsageAdapter,
+  canonicalizeFilePath,
+  fileStatFingerprint,
   inferProjectNameFromPath,
   recordsToCompactBuckets
 } from './index.ts'
@@ -21,16 +23,21 @@ function md5Hex(input: string): string {
   return crypto.createHash('md5').update(input, 'utf8').digest('hex')
 }
 
-function loadKimiRootMetadata(sessionsDir: string): {
+interface KimiRootMetadata {
   workDirByHash: Map<string, string>
   defaultModel: string
-} {
+  fingerprint: string
+}
+
+function loadKimiRootMetadata(sessionsDir: string): KimiRootMetadata {
   const workDirByHash = new Map<string, string>()
   let defaultModel = 'kimi-for-coding'
   const kimiRoot = path.dirname(sessionsDir)
 
-  // Read kimi.json for work_dirs -> hash mapping
   const kimiJsonPath = path.join(kimiRoot, 'kimi.json')
+  const configTomlPath = path.join(kimiRoot, 'config.toml')
+  const fingerprint = `${fileStatFingerprint(kimiJsonPath)}|${fileStatFingerprint(configTomlPath)}`
+
   if (fs.existsSync(kimiJsonPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(kimiJsonPath, 'utf8')) as {
@@ -51,8 +58,6 @@ function loadKimiRootMetadata(sessionsDir: string): {
     }
   }
 
-  // Read config.toml for default_model
-  const configTomlPath = path.join(kimiRoot, 'config.toml')
   if (fs.existsSync(configTomlPath)) {
     try {
       const content = fs.readFileSync(configTomlPath, 'utf8')
@@ -67,7 +72,7 @@ function loadKimiRootMetadata(sessionsDir: string): {
     }
   }
 
-  return { workDirByHash, defaultModel }
+  return { workDirByHash, defaultModel, fingerprint }
 }
 
 function walkKimiWireFiles(rootDir: string): string[] {
@@ -259,7 +264,12 @@ export const kimiAdapter: UsageAdapter = {
     const pathHealth: SourcePathHealth[] = []
     const warnings: string[] = []
     const seenSessionIds = new Set<string>()
-    let fileCount = 0
+    const platform = ctx.platform as NodeJS.Platform
+
+    const candidatesByCanon = new Map<
+      string,
+      { filePath: string; src: (typeof ctx.sources)[number]; rootMeta: KimiRootMetadata }
+    >()
 
     for (const src of ctx.sources) {
       if (!src.exists) {
@@ -276,7 +286,7 @@ export const kimiAdapter: UsageAdapter = {
         continue
       }
 
-      const { workDirByHash, defaultModel } = loadKimiRootMetadata(src.path)
+      const rootMeta = loadKimiRootMetadata(src.path)
       const files = walkKimiWireFiles(src.path)
       pathHealth.push({
         id: src.id,
@@ -288,58 +298,75 @@ export const kimiAdapter: UsageAdapter = {
         custom: src.custom,
         fileCount: files.length
       })
-      fileCount += files.length
 
       for (const filePath of files) {
-        let stat: fs.Stats
-        try {
-          stat = fs.statSync(filePath)
-        } catch {
-          continue
+        const canon = canonicalizeFilePath(filePath, platform)
+        if (!candidatesByCanon.has(canon)) {
+          candidatesByCanon.set(canon, { filePath, src, rootMeta })
         }
+      }
+    }
 
-        const cacheKey = `kimi::${filePath}`
-        activeFileKeys.push(cacheKey)
-        const cached = ctx.cache[cacheKey]
-        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-          cachedBuckets.push(...cached.buckets)
-          for (const b of cached.buckets) {
-            for (const sid of b.sessionIds) seenSessionIds.add(sid)
-          }
-          for (const w of cached.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          continue
-        }
+    const fileCount = candidatesByCanon.size
 
-        try {
-          const parsed = await parseKimiWireFile({
-            filePath,
-            origin: src.origin,
-            machineId: ctx.machineId,
-            platform: ctx.platform,
-            env: src.env,
-            workDirByHash,
-            defaultModel,
-            fallbackTimestampMs: stat.mtimeMs
-          })
-          allRecords.push(...parsed.records)
-          if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
-          for (const w of parsed.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          updatedCacheEntries[cacheKey] = {
-            mtimeMs: stat.mtimeMs,
-            size: stat.size,
-            sessionCount: parsed.records.length > 0 ? 1 : 0,
-            buckets: recordsToCompactBuckets(parsed.records),
-            warnings: parsed.warnings
-          }
-        } catch (err) {
-          warnings.push(
-            `Kimi wire.jsonl parse failed (${path.basename(path.dirname(filePath))}): ${err instanceof Error ? err.message : String(err)}`
-          )
+    for (const [canon, { filePath, src, rootMeta }] of candidatesByCanon.entries()) {
+      let stat: fs.Stats
+      try {
+        stat = fs.statSync(filePath)
+      } catch {
+        continue
+      }
+
+      const stateFp = fileStatFingerprint(path.join(path.dirname(filePath), 'state.json'))
+      const auxFingerprint = `${rootMeta.fingerprint}|${stateFp}`
+
+      const cacheKey = `kimi::${canon}`
+      activeFileKeys.push(cacheKey)
+      const cached = ctx.cache[cacheKey]
+      if (
+        cached &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.size === stat.size &&
+        (cached.auxFingerprint ?? '') === auxFingerprint
+      ) {
+        cachedBuckets.push(...cached.buckets)
+        for (const b of cached.buckets) {
+          for (const sid of b.sessionIds) seenSessionIds.add(sid)
         }
+        for (const w of cached.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
+        }
+        continue
+      }
+
+      try {
+        const parsed = await parseKimiWireFile({
+          filePath,
+          origin: src.origin,
+          machineId: ctx.machineId,
+          platform: ctx.platform,
+          env: src.env,
+          workDirByHash: rootMeta.workDirByHash,
+          defaultModel: rootMeta.defaultModel,
+          fallbackTimestampMs: stat.mtimeMs
+        })
+        allRecords.push(...parsed.records)
+        if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
+        for (const w of parsed.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
+        }
+        updatedCacheEntries[cacheKey] = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          auxFingerprint,
+          sessionCount: parsed.records.length > 0 ? 1 : 0,
+          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
+          warnings: parsed.warnings
+        }
+      } catch (err) {
+        warnings.push(
+          `Kimi wire.jsonl parse failed (${path.basename(path.dirname(filePath))}): ${err instanceof Error ? err.message : String(err)}`
+        )
       }
     }
 

@@ -122,6 +122,86 @@ describe('Token Usage Orca Worker integration', () => {
         receivedAt: Date.now()
       })
 
+      // Concurrent settings mutations + refresh coalesce without dropping the newer alias/settings
+      await Promise.all([
+        worker.request('usage.refresh', { forceFull: true }),
+        worker.request('peer.updateServer', { machineAlias: 'Updated Rig' }),
+        worker.request('sources.setEnabled', { provider: 'codex', enabled: false })
+      ])
+      const updatedSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assert.equal(updatedSnap.localMachine.alias, 'Updated Rig')
+
+      // Atomic generation-tagged chunked peer cache round-trips large bucket lists and cleans old chunks
+      const { createPeerStorageAdapter } = await import('../worker.ts')
+      const mem = new Map<string, unknown>()
+      const fakeOrca = {
+        storage: {
+          async get(k: string) {
+            return (mem.get(k) ?? null) as never
+          },
+          async set(k: string, v: unknown) {
+            mem.set(k, v)
+          },
+          async delete(k: string) {
+            mem.delete(k)
+          },
+          async keys() {
+            return [...mem.keys()]
+          },
+          onDidChange() {
+            return { dispose() {} }
+          }
+        },
+        log() {}
+      }
+      const peerStore = createPeerStorageAdapter(fakeOrca as never)
+      const largeBuckets = Array.from({ length: 1200 }, (_, i) => ({
+        day: '2026-12-20',
+        hour: i % 24,
+        provider: 'antigravity' as const,
+        model: `gemini-4-neon-${i}`,
+        origin: 'orca' as const,
+        env: 'native',
+        isSubagent: false,
+        projectName: `project-${i}`,
+        granularity: 'turn' as const,
+        inputTokens: 1000,
+        cacheReadTokens: 2000,
+        cacheWriteTokens: 0,
+        outputTokens: 300,
+        reasoningTokens: 100,
+        turns: 1,
+        sessionIds: [`s-${i}`],
+        firstTimestampMs: 1797760000000,
+        lastTimestampMs: 1797760001000
+      }))
+      await peerStore.setCached('peer-large', {
+        peerId: 'peer-large',
+        machineId: 'mac-big',
+        alias: 'Mac Big',
+        platform: 'darwin',
+        lastSyncedAt: 1797760001000,
+        buckets: largeBuckets
+      })
+      const gen1ChunkKeys = [...mem.keys()].filter((k) => k.startsWith('peerCacheChunk:v2:peer-large:1:'))
+      assert.ok(gen1ChunkKeys.length >= 2)
+      const loaded1 = await peerStore.getCached('peer-large')
+      assert.equal(loaded1?.buckets.length, 1200)
+
+      // Second write uses gen 2 and deletes gen 1 chunks
+      await peerStore.setCached('peer-large', {
+        peerId: 'peer-large',
+        machineId: 'mac-big',
+        alias: 'Mac Big',
+        platform: 'darwin',
+        lastSyncedAt: 1797760002000,
+        buckets: largeBuckets.slice(0, 10)
+      })
+      const remainingGen1 = [...mem.keys()].filter((k) => k.startsWith('peerCacheChunk:v2:peer-large:1:'))
+      assert.equal(remainingGen1.length, 0)
+      const loaded2 = await peerStore.getCached('peer-large')
+      assert.equal(loaded2?.buckets.length, 10)
+
       assert.deepEqual(worker.refusals, [])
     } finally {
       await worker.deactivate()

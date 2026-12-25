@@ -347,4 +347,165 @@ describe('JSONL adapters (Codex, Kimi CLI, Claude Code)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test('Codex adapter captures subagent parentSessionId, ignores forked second session_meta, and respects last_usage_includes_reasoning=false', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-codex-sub-'))
+    try {
+      const file = path.join(tmpDir, 'rollout-sub-1.jsonl')
+      const lines = [
+        // Line 0: subagent's own session_meta with parent_thread_id
+        JSON.stringify({
+          timestamp: '2026-12-20T08:00:00.000Z',
+          type: 'session_meta',
+          payload: {
+            id: 'sub-thread-111',
+            cwd: '/repo/demo',
+            source: { subagent: { thread_spawn: { parent_thread_id: 'parent-thread-999' } } }
+          }
+        }),
+        // Line 1: forked parent context session_meta — MUST NOT overwrite sessionId or parentSessionId
+        JSON.stringify({
+          timestamp: '2026-12-20T07:55:00.000Z',
+          type: 'session_meta',
+          payload: {
+            id: 'parent-thread-999',
+            cwd: '/repo/other'
+          }
+        }),
+        // Token event where reasoning is NOT included in output_tokens
+        JSON.stringify({
+          timestamp: '2026-12-20T08:00:10.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_usage_includes_reasoning: false,
+              last_token_usage: {
+                input_tokens: 5000,
+                cached_input_tokens: 3000,
+                output_tokens: 400,
+                reasoning_output_tokens: 150,
+                total_tokens: 5550
+              },
+              total_token_usage: { input_tokens: 5000, output_tokens: 400, total_tokens: 5550 }
+            }
+          }
+        })
+      ]
+      fs.writeFileSync(file, lines.join('\n'), 'utf8')
+
+      const res = await codexAdapter.scan({
+        machineId: 'm1',
+        platform: 'win32',
+        sources: [
+          {
+            id: 'codex:0',
+            provider: 'codex',
+            path: tmpDir,
+            label: 'Codex',
+            origin: 'external',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+
+      assert.equal(res.records.length, 1)
+      assert.equal(res.records[0]!.sessionId, 'sub-thread-111')
+      assert.equal(res.records[0]!.parentSessionId, 'parent-thread-999')
+      assert.equal(res.records[0]!.outputTokens, 400)
+      assert.equal(res.records[0]!.reasoningTokens, 150)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('deduplicates overlapping default and custom roots for Codex, Kimi, and Claude on cold and warm scans', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-overlap-'))
+    try {
+      // Codex nested directory overlapping custom subfolder
+      const codexSub = path.join(tmpRoot, 'codex', '2026')
+      fs.mkdirSync(codexSub, { recursive: true })
+      fs.writeFileSync(
+        path.join(codexSub, 'rollout-1.jsonl'),
+        JSON.stringify({
+          timestamp: '2026-12-20T08:00:00.000Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 },
+              total_token_usage: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 }
+            }
+          }
+        }),
+        'utf8'
+      )
+
+      const codexSources = [
+        { id: 'c1', provider: 'codex' as const, path: path.join(tmpRoot, 'codex'), label: 'Default', origin: 'external' as const, env: 'native', custom: false, exists: true },
+        { id: 'c2', provider: 'codex' as const, path: codexSub, label: 'Custom', origin: 'external' as const, env: 'native', custom: true, exists: true }
+      ]
+      const cCold = await codexAdapter.scan({ machineId: 'm1', platform: process.platform, sources: codexSources, cache: {} })
+      assert.equal(cCold.fileCount, 1)
+      assert.equal(cCold.records.length, 1)
+      const cWarm = await codexAdapter.scan({ machineId: 'm1', platform: process.platform, sources: codexSources, cache: cCold.updatedCacheEntries })
+      assert.equal(cWarm.cachedBuckets.length, 1)
+
+      // Claude overlapping roots
+      const claudeSub = path.join(tmpRoot, 'claude', 'proj')
+      fs.mkdirSync(claudeSub, { recursive: true })
+      fs.writeFileSync(
+        path.join(claudeSub, 's1.jsonl'),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'cl-1',
+          timestamp: '2026-12-20T08:00:00.000Z',
+          message: { id: 'm1', model: 'claude-sonnet-4', usage: { input_tokens: 500, output_tokens: 100 } }
+        }),
+        'utf8'
+      )
+      const claudeSources = [
+        { id: 'cl1', provider: 'claude' as const, path: path.join(tmpRoot, 'claude'), label: 'Default', origin: 'external' as const, env: 'native', custom: false, exists: true },
+        { id: 'cl2', provider: 'claude' as const, path: claudeSub, label: 'Custom', origin: 'external' as const, env: 'native', custom: true, exists: true }
+      ]
+      const clCold = await claudeAdapter.scan({ machineId: 'm1', platform: process.platform, sources: claudeSources, cache: {} })
+      assert.equal(clCold.fileCount, 1)
+      const clWarm = await claudeAdapter.scan({ machineId: 'm1', platform: process.platform, sources: claudeSources, cache: clCold.updatedCacheEntries })
+      assert.equal(clWarm.cachedBuckets.length, 1)
+
+      // Kimi overlapping roots + config.toml cache invalidation
+      const kimiRoot = path.join(tmpRoot, 'kimi')
+      const kimiSessDir = path.join(kimiRoot, 'sessions', 'hash1', 'ksess1')
+      fs.mkdirSync(kimiSessDir, { recursive: true })
+      fs.writeFileSync(path.join(kimiRoot, 'config.toml'), 'default_model = "kimi-for-coding"\n', 'utf8')
+      fs.writeFileSync(
+        path.join(kimiSessDir, 'wire.jsonl'),
+        JSON.stringify({
+          timestamp: 1797760800,
+          message: { type: 'StatusUpdate', payload: { message_id: 'km1', token_usage: { input_other: 300, output: 50 } } }
+        }),
+        'utf8'
+      )
+      const kimiSources = [
+        { id: 'k1', provider: 'kimi' as const, path: path.join(kimiRoot, 'sessions'), label: 'Default', origin: 'external' as const, env: 'native', custom: false, exists: true },
+        { id: 'k2', provider: 'kimi' as const, path: kimiSessDir, label: 'Custom', origin: 'external' as const, env: 'native', custom: true, exists: true }
+      ]
+      const kCold = await kimiAdapter.scan({ machineId: 'm1', platform: process.platform, sources: kimiSources, cache: {} })
+      assert.equal(kCold.fileCount, 1)
+      assert.equal(kCold.records[0]!.model, 'kimi-for-coding')
+
+      // Updating config.toml must invalidate the cached Kimi bucket
+      fs.writeFileSync(path.join(kimiRoot, 'config.toml'), 'default_model = "kimi-code/kimi-k2-turbo"\n', 'utf8')
+      const future = new Date(Date.now() + 5000)
+      fs.utimesSync(path.join(kimiRoot, 'config.toml'), future, future)
+      const kInvalidated = await kimiAdapter.scan({ machineId: 'm1', platform: process.platform, sources: [kimiSources[0]!], cache: kCold.updatedCacheEntries })
+      assert.equal(kInvalidated.records.length, 1)
+      assert.equal(kInvalidated.records[0]!.model, 'kimi-k2-turbo')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

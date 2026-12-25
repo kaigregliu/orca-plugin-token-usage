@@ -12,6 +12,7 @@ import {
   type AdapterScanResult,
   type CachedFileEntry,
   type UsageAdapter,
+  canonicalizeFilePath,
   inferProjectNameFromPath,
   recordsToCompactBuckets
 } from './index.ts'
@@ -170,7 +171,6 @@ export async function parseClaudeJsonlFile(options: {
         dedupKey
       }
 
-      // Claude streaming may emit multiple assistant lines for the same message.id; keep the final/largest output chunk
       const existing = deduped.get(dedupKey)
       if (!existing || rawOutput >= existing.rawOutput) {
         deduped.set(dedupKey, { record, rawOutput })
@@ -206,7 +206,12 @@ export const claudeAdapter: UsageAdapter = {
     const pathHealth: SourcePathHealth[] = []
     const warnings: string[] = []
     const seenSessionIds = new Set<string>()
-    let fileCount = 0
+    const platform = ctx.platform as NodeJS.Platform
+
+    const candidatesByCanon = new Map<
+      string,
+      { filePath: string; src: (typeof ctx.sources)[number] }
+    >()
 
     for (const src of ctx.sources) {
       if (!src.exists) {
@@ -234,56 +239,64 @@ export const claudeAdapter: UsageAdapter = {
         custom: src.custom,
         fileCount: files.length
       })
-      fileCount += files.length
 
       for (const filePath of files) {
-        let stat: fs.Stats
-        try {
-          stat = fs.statSync(filePath)
-        } catch {
-          continue
+        const canon = canonicalizeFilePath(filePath, platform)
+        if (!candidatesByCanon.has(canon)) {
+          candidatesByCanon.set(canon, { filePath, src })
         }
+      }
+    }
 
-        const cacheKey = `claude::${filePath}`
-        activeFileKeys.push(cacheKey)
-        const cached = ctx.cache[cacheKey]
-        if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-          cachedBuckets.push(...cached.buckets)
-          for (const b of cached.buckets) {
-            for (const sid of b.sessionIds) seenSessionIds.add(sid)
-          }
-          for (const w of cached.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          continue
-        }
+    const fileCount = candidatesByCanon.size
 
-        try {
-          const parsed = await parseClaudeJsonlFile({
-            filePath,
-            origin: src.origin,
-            machineId: ctx.machineId,
-            platform: ctx.platform,
-            env: src.env,
-            fallbackTimestampMs: stat.mtimeMs
-          })
-          allRecords.push(...parsed.records)
-          for (const sid of parsed.sessionIds) seenSessionIds.add(sid)
-          for (const w of parsed.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          updatedCacheEntries[cacheKey] = {
-            mtimeMs: stat.mtimeMs,
-            size: stat.size,
-            sessionCount: parsed.sessionIds.length,
-            buckets: recordsToCompactBuckets(parsed.records),
-            warnings: parsed.warnings
-          }
-        } catch (err) {
-          warnings.push(
-            `Claude JSONL parse failed (${path.basename(filePath)}): ${err instanceof Error ? err.message : String(err)}`
-          )
+    for (const [canon, { filePath, src }] of candidatesByCanon.entries()) {
+      let stat: fs.Stats
+      try {
+        stat = fs.statSync(filePath)
+      } catch {
+        continue
+      }
+
+      const cacheKey = `claude::${canon}`
+      activeFileKeys.push(cacheKey)
+      const cached = ctx.cache[cacheKey]
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        cachedBuckets.push(...cached.buckets)
+        for (const b of cached.buckets) {
+          for (const sid of b.sessionIds) seenSessionIds.add(sid)
         }
+        for (const w of cached.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
+        }
+        continue
+      }
+
+      try {
+        const parsed = await parseClaudeJsonlFile({
+          filePath,
+          origin: src.origin,
+          machineId: ctx.machineId,
+          platform: ctx.platform,
+          env: src.env,
+          fallbackTimestampMs: stat.mtimeMs
+        })
+        allRecords.push(...parsed.records)
+        for (const sid of parsed.sessionIds) seenSessionIds.add(sid)
+        for (const w of parsed.warnings) {
+          if (!warnings.includes(w)) warnings.push(w)
+        }
+        updatedCacheEntries[cacheKey] = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          sessionCount: parsed.sessionIds.length,
+          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
+          warnings: parsed.warnings
+        }
+      } catch (err) {
+        warnings.push(
+          `Claude JSONL parse failed (${path.basename(filePath)}): ${err instanceof Error ? err.message : String(err)}`
+        )
       }
     }
 
