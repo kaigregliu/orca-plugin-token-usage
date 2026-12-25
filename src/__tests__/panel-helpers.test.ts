@@ -1,13 +1,17 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
   HEATMAP_LAYOUT,
+  PEER_TOKEN_MISMATCH_MESSAGE,
   buildPeerAddFeedback,
   computeHeatmapMonthLabels,
   computeHeatmapSvgSize,
   computeVisibleHeatmapWeeks,
   filterUnaddedDiscoveredPeers,
   formatDiscoveryToastMessage,
+  formatPeerErrorBadge,
+  formatPeerErrorReason,
   formatSuggestedHostLabel,
+  isUnauthorizedPeerError,
   savePeerServerWithOptionalToken,
   sliceHeatmapCellsToWeeks
 } from '../../panel/panel-helpers.js'
@@ -158,7 +162,7 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
       assert.deepEqual(rpcOrder, ['peer.updateServer'])
 
       // Verify plugin version bump
-      assert.equal(PLUGIN_VERSION, '0.1.3')
+      assert.equal(PLUGIN_VERSION, '0.1.4')
     } finally {
       await worker.deactivate()
     }
@@ -434,7 +438,7 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
     assert.ok(online.detail.includes('Mac Mini Studio'))
     assert.ok(online.detail.includes('darwin'))
 
-    // 2. Saved but currently unreachable with error -> amber warning with exact error
+    // 2. Saved but currently unreachable with 401 -> amber warning with explicit token-mismatch guidance
     const errPeer = buildPeerAddFeedback(
       { id: 'peer-2', name: 'Linux Box', baseUrl: 'http://192.168.1.50:17831' },
       [
@@ -447,12 +451,32 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
       ],
       [{ id: 'peer-2' }]
     )
+    assertStrictJson(errPeer, 'buildPeerAddFeedback.errPeer401')
     assert.equal(errPeer.variant, 'warning')
     assert.equal(errPeer.peerId, 'peer-2')
     assert.ok(errPeer.title.includes('Linux Box'))
     assert.ok(errPeer.title.includes('unreachable'))
     assert.ok(errPeer.detail.includes('http://192.168.1.50:17831'))
-    assert.ok(errPeer.detail.includes('HTTP 401 Unauthorized'))
+    assert.ok(errPeer.detail.includes(PEER_TOKEN_MISMATCH_MESSAGE))
+    assert.ok(errPeer.detail.includes('Token mismatch'))
+    assert.ok(errPeer.detail.includes('exact same Shared Bearer Token'))
+
+    // 2b. Non-401 error preserves original reason verbatim
+    const timeoutPeer = buildPeerAddFeedback(
+      { id: 'peer-2b', name: 'Slow Box', baseUrl: 'http://100.64.0.22:17831' },
+      [
+        {
+          id: 'peer-2b',
+          baseUrl: 'http://100.64.0.22:17831',
+          status: 'offline',
+          error: 'Request timed out after 10000ms'
+        }
+      ],
+      [{ id: 'peer-2b' }]
+    )
+    assertStrictJson(timeoutPeer, 'buildPeerAddFeedback.timeoutPeer')
+    assert.equal(timeoutPeer.variant, 'warning')
+    assert.ok(timeoutPeer.detail.includes('Request timed out after 10000ms'))
 
     // 3. Saved and offline (no error message) -> amber warning noting offline cache fallback
     const offlinePeer = buildPeerAddFeedback(
@@ -484,5 +508,35 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
     assert.equal(rejected.peerId, null)
     assert.ok(rejected.title.includes('Could not add'))
     assert.ok(rejected.detail.includes('http://'))
+  })
+
+  test('401 mismatch error formatting helpers produce explicit guidance and strict JSON', () => {
+    assert.equal(isUnauthorizedPeerError('Unauthorized (401)'), true)
+    assert.equal(isUnauthorizedPeerError('HTTP 401'), true)
+    assert.equal(isUnauthorizedPeerError('unauthorized token'), true)
+    assert.equal(isUnauthorizedPeerError('Request timed out after 10000ms'), false)
+    assert.equal(isUnauthorizedPeerError(''), false)
+
+    assert.equal(formatPeerErrorReason('Unauthorized (401)'), PEER_TOKEN_MISMATCH_MESSAGE)
+    assert.equal(formatPeerErrorReason('HTTP 401 Unauthorized'), PEER_TOKEN_MISMATCH_MESSAGE)
+    assert.equal(formatPeerErrorReason('ECONNREFUSED'), 'ECONNREFUSED')
+    assert.equal(formatPeerErrorReason('   '), '')
+
+    assert.equal(formatPeerErrorBadge('Unauthorized (401)'), 'Unauthorized (401)')
+    assert.equal(formatPeerErrorBadge(PEER_TOKEN_MISMATCH_MESSAGE), 'Unauthorized (401)')
+    assert.equal(formatPeerErrorBadge('HTTP 503'), 'HTTP 503')
+    assert.equal(
+      formatPeerErrorBadge('A very long network error message that exceeds twenty eight chars'),
+      'Error'
+    )
+    assert.equal(formatPeerErrorBadge(''), 'Error')
+
+    assertStrictJson(
+      {
+        reason: formatPeerErrorReason('HTTP 401'),
+        badge: formatPeerErrorBadge('HTTP 401')
+      },
+      'peer401Formatting'
+    )
   })
 })

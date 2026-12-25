@@ -1,5 +1,9 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { buildPeerUsageResponse } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
+import { PEER_TOKEN_MISMATCH_ERROR } from '../peer-client.ts'
+import { PeerHttpServer } from '../peer-server.ts'
+import type { AggregatedBucket } from '../types.ts'
 import * as workerMain from '../worker.ts'
 
 describe('Token Usage Orca Worker integration', () => {
@@ -383,6 +387,272 @@ describe('Token Usage Orca Worker integration', () => {
       assert.deepEqual(worker.refusals, [])
     } finally {
       await worker.deactivate()
+    }
+  })
+
+  test('peer.setToken and peer.generateToken immediately re-pull configured remote peers so offline/401 flips to online without waiting for timer', async () => {
+    const todayIso = new Date().toISOString().slice(0, 10)
+    const nowMs = Date.now()
+    const sharedToken = 'matching-shared-token-v014'
+    const remoteBuckets: AggregatedBucket[] = [
+      {
+        day: todayIso,
+        hour: new Date(nowMs).getUTCHours(),
+        provider: 'codex',
+        model: 'gpt-5',
+        origin: 'orca',
+        env: 'native',
+        isSubagent: false,
+        projectName: 'remote-project',
+        granularity: 'turn',
+        inputTokens: 12_000,
+        cacheReadTokens: 8_000,
+        cacheWriteTokens: 0,
+        outputTokens: 3_000,
+        reasoningTokens: 1_000,
+        turns: 2,
+        sessionIds: ['remote-sess-1'],
+        firstTimestampMs: nowMs - 2_000,
+        lastTimestampMs: nowMs
+      }
+    ]
+
+    const peerServer = new PeerHttpServer({
+      getMeta: () => ({
+        machineId: 'mac-mini-sync-test',
+        alias: 'Mac Mini',
+        platform: 'darwin',
+        version: '0.1.4',
+        providers: ['codex'],
+        lastScanAt: nowMs
+      }),
+      getUsage: (fromMs, toMs) =>
+        buildPeerUsageResponse({
+          machineId: 'mac-mini-sync-test',
+          alias: 'Mac Mini',
+          platform: 'darwin',
+          lastScanAt: nowMs,
+          buckets: remoteBuckets,
+          fromMs,
+          toMs
+        })
+    })
+
+    const peerStatus = await peerServer.reconfigure({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      token: sharedToken
+    })
+    assert.equal(peerStatus.state, 'listening')
+    const peerUrl = `http://127.0.0.1:${peerStatus.port}`
+
+    const host = mockHost({
+      settings: {
+        machineAlias: '9700x',
+        enableAntigravity: false,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 3600,
+        customPathsJson: '[]',
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeersJson: JSON.stringify([
+          { id: 'peer-mac', name: 'Mac Mini', baseUrl: peerUrl, enabled: true }
+        ])
+      },
+      secrets: {
+        peerAuthToken: 'wrong-initial-token'
+      },
+      results: {
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false }
+      }
+    })
+
+    const worker = await mountWorker(workerMain, { host })
+    try {
+      // Initial dashboard sees 401 error because token is mismatched
+      const initialSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assertStrictJson(initialSnap, 'setTokenSync.initialSnap')
+      assert.equal(initialSnap.peers.length, 1)
+      assert.equal(initialSnap.peers[0]!.status, 'error')
+      assert.equal(initialSnap.peers[0]!.error, PEER_TOKEN_MISMATCH_ERROR)
+      assert.equal(initialSnap.kpis.totalTokens, 0)
+
+      // Calling peer.setToken with the matching token immediately pulls remote peers -> online & merged
+      const setRes = await worker.request('peer.setToken', { token: sharedToken })
+      assertStrictJson(setRes, 'setTokenSync.setRes')
+      assert.equal(setRes.ok, true)
+      assert.equal(setRes.hasToken, true)
+      assert.equal(setRes.peers.length, 1)
+      assert.equal(setRes.peers[0]!.status, 'online')
+      assert.ok(setRes.peers[0]!.lastSyncedAt !== null)
+
+      const onlineSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assertStrictJson(onlineSnap, 'setTokenSync.onlineSnap')
+      assert.equal(onlineSnap.peers[0]!.status, 'online')
+      assert.equal(onlineSnap.kpis.totalTokens, 24_000)
+      assert.equal(onlineSnap.machines.length, 2)
+
+      // Calling peer.generateToken generates a new token and immediately re-pulls remote peers (which now mismatch -> offline w/ cached data + 401 reason)
+      const genRes = await worker.request('peer.generateToken')
+      assertStrictJson(genRes, 'setTokenSync.genRes')
+      assert.equal(genRes.ok, true)
+      assert.equal(genRes.peers.length, 1)
+      assert.equal(genRes.peers[0]!.status, 'offline')
+      assert.equal(genRes.peers[0]!.error, PEER_TOKEN_MISMATCH_ERROR)
+
+      // Restoring matching token flips cached offline peer straight back to online
+      const recoverRes = await worker.request('peer.setToken', { token: sharedToken })
+      assertStrictJson(recoverRes, 'setTokenSync.recoverRes')
+      assert.equal(recoverRes.peers[0]!.status, 'online')
+      assert.equal(recoverRes.peers[0]!.error, undefined)
+
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+      await peerServer.stop()
+    }
+  })
+
+  test('peer.testConnection success immediately syncs configured peer so status flips to online and usage merges', async () => {
+    const todayIso = new Date().toISOString().slice(0, 10)
+    const nowMs = Date.now()
+    const sharedToken = 'test-conn-sync-token-v014'
+    const remoteBuckets: AggregatedBucket[] = [
+      {
+        day: todayIso,
+        hour: new Date(nowMs).getUTCHours(),
+        provider: 'antigravity',
+        model: 'gemini-4-neon',
+        origin: 'orca',
+        env: 'native',
+        isSubagent: false,
+        projectName: 'peer-sync-repo',
+        granularity: 'turn',
+        inputTokens: 15_000,
+        cacheReadTokens: 10_000,
+        cacheWriteTokens: 0,
+        outputTokens: 5_000,
+        reasoningTokens: 0,
+        turns: 3,
+        sessionIds: ['remote-test-conn-1'],
+        firstTimestampMs: nowMs - 3_000,
+        lastTimestampMs: nowMs
+      }
+    ]
+
+    const peerServer = new PeerHttpServer({
+      getMeta: () => ({
+        machineId: 'win-13600kf-test',
+        alias: '13600KF',
+        platform: 'win32',
+        version: '0.1.4',
+        providers: ['antigravity'],
+        lastScanAt: nowMs
+      }),
+      getUsage: (fromMs, toMs) =>
+        buildPeerUsageResponse({
+          machineId: 'win-13600kf-test',
+          alias: '13600KF',
+          platform: 'win32',
+          lastScanAt: nowMs,
+          buckets: remoteBuckets,
+          fromMs,
+          toMs
+        })
+    })
+
+    // Start with server listening on a known port, then stop it before worker activation so initial scan marks peer offline
+    const initialBind = await peerServer.reconfigure({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      token: sharedToken
+    })
+    const reservedPort = initialBind.port
+    const peerUrl = `http://127.0.0.1:${reservedPort}`
+    await peerServer.stop()
+
+    const host = mockHost({
+      settings: {
+        machineAlias: '9700x',
+        enableAntigravity: false,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 3600,
+        customPathsJson: '[]',
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeersJson: JSON.stringify([
+          { id: 'peer-13600kf', name: '13600KF', baseUrl: peerUrl, enabled: true }
+        ])
+      },
+      secrets: {
+        peerAuthToken: sharedToken
+      },
+      results: {
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false }
+      }
+    })
+
+    const worker = await mountWorker(workerMain, { host })
+    try {
+      // Initial scan sees peer offline while server is stopped
+      const offlineSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assertStrictJson(offlineSnap, 'testConnSync.offlineSnap')
+      assert.equal(offlineSnap.peers[0]!.status, 'offline')
+      assert.equal(offlineSnap.peers[0]!.lastSyncedAt, null)
+      assert.equal(offlineSnap.kpis.totalTokens, 0)
+
+      // Bring peer server back up on the same port
+      const restarted = await peerServer.reconfigure({
+        enabled: true,
+        host: '127.0.0.1',
+        port: reservedPort,
+        token: sharedToken
+      })
+      assert.equal(restarted.state, 'listening')
+
+      // Click Test (even with trailing slash & without peerId, matching normalized baseUrl works too)
+      const testRes = await worker.request('peer.testConnection', {
+        baseUrl: `${peerUrl}/`,
+        peerId: 'peer-13600kf'
+      })
+      assertStrictJson(testRes, 'testConnSync.testRes')
+      assert.equal(testRes.ok, true)
+      assert.equal(testRes.meta?.alias, '13600KF')
+      assert.equal(testRes.peerStatus?.status, 'online')
+      assert.ok(testRes.peerStatus?.lastSyncedAt !== null)
+
+      // Dashboard immediately shows green online status AND merged remote usage without a separate manual refresh
+      const syncedSnap = await worker.request('usage.getDashboard', { range: 'today' })
+      assertStrictJson(syncedSnap, 'testConnSync.syncedSnap')
+      assert.equal(syncedSnap.peers[0]!.status, 'online')
+      assert.ok(syncedSnap.peers[0]!.lastSyncedAt !== null)
+      assert.equal(syncedSnap.kpis.totalTokens, 30_000)
+      assert.equal(syncedSnap.projects[0]?.projectName, 'peer-sync-repo')
+      assert.equal(syncedSnap.machines.length, 2)
+      assert.equal(syncedSnap.machines[1]!.status, 'online')
+
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await worker.deactivate()
+      await peerServer.stop()
     }
   })
 })

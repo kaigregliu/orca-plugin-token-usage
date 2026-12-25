@@ -5,6 +5,9 @@ import { buildPeerUsageResponse } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
 import {
   type CachedPeerSnapshot,
+  DEFAULT_PEER_PULL_TIMEOUT_MS,
+  DEFAULT_PEER_TEST_TIMEOUT_MS,
+  PEER_TOKEN_MISMATCH_ERROR,
   discoverPairedOrcaPeers,
   filterUnaddedDiscoveredPeers,
   isSafeWindowsBatchPath,
@@ -54,7 +57,7 @@ describe('Peer HTTP server & client', () => {
         machineId: 'mac-mini-01',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.3',
+        version: '0.1.4',
         providers: ['antigravity', 'codex'],
         lastScanAt: 1798114000000
       }),
@@ -105,12 +108,16 @@ describe('Peer HTTP server & client', () => {
       assert.equal(liveStatus.hasToken, true)
       const baseUrl = `http://127.0.0.1:${liveStatus.port}`
 
-      // 4. Reject missing / wrong Bearer token with 401
+      // 4. Reject missing / wrong Bearer token with 401 and actionable mismatch text
+      assert.equal(DEFAULT_PEER_PULL_TIMEOUT_MS, 10_000)
+      assert.equal(DEFAULT_PEER_TEST_TIMEOUT_MS, 6_000)
       const unauth = await fetch(`${baseUrl}/v1/meta`)
       assert.equal(unauth.status, 401)
       const badToken = await testPeerConnection({ baseUrl, token: 'wrong-token' })
       assert.equal(badToken.ok, false)
+      assert.equal(badToken.error, PEER_TOKEN_MISMATCH_ERROR)
       assert.ok(badToken.error?.includes('401'))
+      assert.ok(badToken.error?.includes('Token mismatch'))
 
       // 5. Valid testConnection succeeds
       const okTest = await testPeerConnection({ baseUrl, token })

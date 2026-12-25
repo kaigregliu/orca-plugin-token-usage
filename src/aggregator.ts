@@ -40,7 +40,7 @@ import type {
   UsageOrigin
 } from './types.ts'
 
-export const PLUGIN_VERSION = '0.1.3'
+export const PLUGIN_VERSION = '0.1.4'
 export const HEATMAP_DAYS = 365
 
 export const PROVIDER_LABELS: Record<ProviderId, string> = {

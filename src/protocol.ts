@@ -60,11 +60,11 @@ declare module 'orca' {
     }
     'peer.setToken': {
       input: { token: string }
-      output: { ok: true; hasToken: boolean; status: PeerServerStatus }
+      output: { ok: true; hasToken: boolean; status: PeerServerStatus; peers: PeerStatus[] }
     }
     'peer.generateToken': {
       input: undefined
-      output: { ok: true; token: string; status: PeerServerStatus }
+      output: { ok: true; token: string; status: PeerServerStatus; peers: PeerStatus[] }
     }
     'peer.saveRemotes': {
       input: { peers: RemotePeerConfig[] }
@@ -77,6 +77,7 @@ declare module 'orca' {
         latencyMs: number
         meta?: { machineId: string; alias: string; platform: string }
         error?: string
+        peerStatus?: PeerStatus
       }
     }
     'peer.discoverOrca': {
