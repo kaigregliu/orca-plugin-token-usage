@@ -27,6 +27,8 @@ export interface AdapterScanContext {
   platform: string
   sources: DiscoveredSourcePath[]
   cache: FileScanCache
+  hasActiveOpenCodeDb?: boolean
+  activeOpenCodeEnvs?: ReadonlySet<string>
 }
 
 export interface AdapterScanResult {
@@ -66,6 +68,64 @@ export function fileStatFingerprint(filePath: string): string {
   } catch {
     return '0:0'
   }
+}
+
+export function asRecord(val: unknown): Record<string, unknown> | null {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return null
+  return val as Record<string, unknown>
+}
+
+export function toNonNegInt(val: unknown): number {
+  const n = typeof val === 'number' ? val : Number(val)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+export function parseTimestampMs(raw: unknown, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const trimmed = raw.trim()
+    const asNum = Number(trimmed)
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 1e12 ? Math.round(asNum * 1000) : Math.round(asNum)
+    }
+    const ms = Date.parse(trimmed)
+    if (!Number.isNaN(ms) && ms > 0) return ms
+  }
+  return fallback
+}
+
+export function readWalStats(dbPath: string): { walMtimeMs: number; walSize: number } {
+  try {
+    const walStat = fs.statSync(`${dbPath}-wal`)
+    return { walMtimeMs: walStat.mtimeMs, walSize: walStat.size }
+  } catch {
+    return { walMtimeMs: 0, walSize: 0 }
+  }
+}
+
+export function resolveSqliteDbPath(sourcePath: string, defaultDbFileName: string): string | null {
+  try {
+    const st = fs.statSync(sourcePath)
+    if (st.isFile()) {
+      const lower = sourcePath.toLowerCase()
+      return lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.endsWith('.sqlite3')
+        ? sourcePath
+        : null
+    }
+    if (st.isDirectory()) {
+      const candidate = path.join(sourcePath, defaultDbFileName)
+      return fs.existsSync(candidate) ? candidate : null
+    }
+  } catch {
+    // Source missing or inaccessible
+  }
+  return null
+}
+
+export function nonEmptyString(val: unknown): string | undefined {
+  return typeof val === 'string' && val.trim() ? val.trim() : undefined
 }
 
 export function toUtcDayHour(timestampMs: number): { day: string; hour: number } {

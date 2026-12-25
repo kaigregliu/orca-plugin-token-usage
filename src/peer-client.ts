@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { VALID_PROVIDERS } from './providers.ts'
 import type {
   AggregatedBucket,
   DiscoveredOrcaPeer,
@@ -20,13 +21,6 @@ export const DEFAULT_PEER_TEST_TIMEOUT_MS = 6_000
 export const PEER_TOKEN_MISMATCH_ERROR =
   'Unauthorized (401) — Token mismatch. Paste the exact same Shared Bearer Token on both machines.'
 
-const VALID_PROVIDERS = new Set<ProviderId>([
-  'antigravity',
-  'codex',
-  'kimi',
-  'claude',
-  'orca'
-])
 const VALID_ORIGINS = new Set<UsageOrigin>(['orca', 'external'])
 const VALID_GRANULARITIES = new Set<UsageGranularity>(['turn', 'summary'])
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/

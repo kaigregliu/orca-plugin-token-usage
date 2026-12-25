@@ -29,6 +29,7 @@ import {
 } from './peer-client.ts'
 import { PeerHttpServer } from './peer-server.ts'
 import { cloneDefaultPricing, sanitizePricingTable } from './pricing.ts'
+import { LOCAL_PROVIDER_SPECS, type LocalProviderSpec, isLocalProviderId } from './providers.ts'
 import './protocol.ts'
 import type {
   AggregatedBucket,
@@ -107,12 +108,7 @@ function validateCustomPath(item: unknown): CustomSourcePath | null {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return null
   const o = item as Record<string, unknown>
   const provider = o.provider
-  if (
-    provider !== 'antigravity' &&
-    provider !== 'codex' &&
-    provider !== 'kimi' &&
-    provider !== 'claude'
-  ) {
+  if (!isLocalProviderId(provider)) {
     return null
   }
   if (typeof o.path !== 'string' || !o.path.trim()) return null
@@ -124,6 +120,11 @@ function validateCustomPath(item: unknown): CustomSourcePath | null {
     ...(label ? { label } : {}),
     enabled: o.enabled !== false
   }
+}
+
+function parseDisabledProviders(raw: unknown): LocalProviderId[] {
+  const parsed = parseJsonArray(raw, (item) => (isLocalProviderId(item) ? item : null))
+  return [...new Set(parsed)]
 }
 
 export function validateRemotePeer(item: unknown): RemotePeerConfig | null {
@@ -157,6 +158,7 @@ function readSettingsFromRecord(raw: Record<string, JsonValue>): PluginSettingsS
     enableCodex: bool('enableCodex', true),
     enableKimi: bool('enableKimi', true),
     enableClaude: bool('enableClaude', true),
+    disabledProviders: parseDisabledProviders(raw.disabledProvidersJson),
     enableWslScan: bool('enableWslScan', false),
     showCostEstimates: bool('showCostEstimates', false),
     showCostInStatusBar: bool('showCostInStatusBar', false),
@@ -864,14 +866,23 @@ function registerHandlers(rt: WorkerRuntime): void {
     }),
 
     handleStrict('sources.setEnabled', async ({ provider, enabled }) => {
-      const settingKeyMap: Record<LocalProviderId, string> = {
-        antigravity: 'enableAntigravity',
-        codex: 'enableCodex',
-        kimi: 'enableKimi',
-        claude: 'enableClaude'
+      if (!isLocalProviderId(provider)) {
+        throw new Error(`Unsupported provider: ${String(provider)}`)
       }
+      const spec: LocalProviderSpec = LOCAL_PROVIDER_SPECS[provider]
+      const nextEnabled = Boolean(enabled)
       await writeOwnSettings(rt, async () => {
-        await orca.settings.set(settingKeyMap[provider], Boolean(enabled))
+        if (spec.legacySettingKey) {
+          await orca.settings.set(spec.legacySettingKey, nextEnabled)
+        } else {
+          const disabledSet = new Set<LocalProviderId>(rt.settings.disabledProviders)
+          if (nextEnabled) {
+            disabledSet.delete(provider)
+          } else {
+            disabledSet.add(provider)
+          }
+          await orca.settings.set('disabledProvidersJson', JSON.stringify([...disabledSet]))
+        }
       })
       await performRefresh(rt, false)
       return { ok: true as const }

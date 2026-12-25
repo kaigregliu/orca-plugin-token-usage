@@ -36,6 +36,7 @@ const state = {
   heatmapResizeRaf: null,
   dirtyServerForm: false,
   dirtyPricingTable: false,
+  undetectedSourcesOpen: false,
   toastTimer: null
 }
 
@@ -603,30 +604,34 @@ function renderSourcesAndPeers(snap, options = {}) {
   wslRow.classList.toggle('hidden', !snap.isWindows)
   $('wslToggle').checked = Boolean(snap.settings.enableWslScan)
 
-  // Local sources
-  $('sourcesList').innerHTML = snap.sources
-    .map((src) => {
-      const isToggleable = src.provider !== 'orca'
-      const pathsHtml = src.discoveredPaths
-        .map((p) => {
-          const existsBadge = p.exists
-            ? `<span class="badge badge-ok">${p.fileCount} files</span>`
-            : '<span class="badge badge-muted">not found</span>'
-          const envBadge =
-            p.env !== 'native' ? `<span class="badge badge-accent">${escapeHtml(p.env)}</span>` : ''
-          return `<div class="path-line">
+  // Local sources: show active/detected/disabled sources prominently and collapse undetected ones
+  const existingDetails = $('undetectedSourcesDetails')
+  if (existingDetails) {
+    state.undetectedSourcesOpen = Boolean(existingDetails.open)
+  }
+
+  const renderSourceItemHtml = (src) => {
+    const isToggleable = src.provider !== 'orca'
+    const pathsHtml = src.discoveredPaths
+      .map((p) => {
+        const existsBadge = p.exists
+          ? `<span class="badge badge-ok">${p.fileCount} files</span>`
+          : '<span class="badge badge-muted">not found</span>'
+        const envBadge =
+          p.env !== 'native' ? `<span class="badge badge-accent">${escapeHtml(p.env)}</span>` : ''
+        return `<div class="path-line">
             <span class="path-text" title="${escapeHtml(p.path)}">${escapeHtml(p.label)}: ${escapeHtml(p.path)}</span>
             <span class="row-gap-xs">${envBadge}${existsBadge}</span>
           </div>`
-        })
-        .join('')
+      })
+      .join('')
 
-      const warnHtml =
-        src.warnings.length > 0
-          ? `<div class="alert-warn">${src.warnings.slice(0, 3).map(escapeHtml).join('<br>')}</div>`
-          : ''
+    const warnHtml =
+      src.warnings.length > 0
+        ? `<div class="alert-warn">${src.warnings.slice(0, 3).map(escapeHtml).join('<br>')}</div>`
+        : ''
 
-      return `<div class="source-item">
+    return `<div class="source-item">
         <div class="source-head">
           <label class="toggle-inline">
             ${
@@ -641,8 +646,60 @@ function renderSourcesAndPeers(snap, options = {}) {
         <div class="path-list">${pathsHtml}</div>
         ${warnHtml}
       </div>`
+  }
+
+  const activeSources = []
+  const undetectedSources = []
+  for (const src of snap.sources) {
+    const hasPathOrCustom = (src.discoveredPaths || []).some((p) => p.exists || p.custom)
+    const isActiveOrNotable =
+      src.provider === 'orca' ||
+      !src.enabled ||
+      hasPathOrCustom ||
+      src.sessionCount > 0 ||
+      (src.warnings && src.warnings.length > 0)
+    if (isActiveOrNotable) {
+      activeSources.push(src)
+    } else {
+      undetectedSources.push(src)
+    }
+  }
+
+  const undetectedHtml =
+    undetectedSources.length > 0
+      ? `<details id="undetectedSourcesDetails" class="undetected-sources"${state.undetectedSourcesOpen ? ' open' : ''}>
+          <summary class="undetected-sources-summary">
+            <span>Not detected on this machine (${undetectedSources.length})</span>
+          </summary>
+          <div class="stack-sm undetected-sources-body">
+            ${undetectedSources.map(renderSourceItemHtml).join('')}
+          </div>
+        </details>`
+      : ''
+
+  $('sourcesList').innerHTML = activeSources.map(renderSourceItemHtml).join('') + undetectedHtml
+  const nextDetails = $('undetectedSourcesDetails')
+  if (nextDetails) {
+    nextDetails.addEventListener('toggle', () => {
+      state.undetectedSourcesOpen = Boolean(nextDetails.open)
     })
-    .join('')
+  }
+
+  // Dynamically populate custom path provider select from snapshot local sources
+  const providerSelect = $('customPathProvider')
+  const localSources = snap.sources.filter((s) => s.provider !== 'orca')
+  if (providerSelect && localSources.length > 0) {
+    const prevValue = providerSelect.value
+    providerSelect.innerHTML = localSources
+      .map(
+        (s) =>
+          `<option value="${escapeHtml(s.provider)}">${escapeHtml(s.label)}</option>`
+      )
+      .join('')
+    if (prevValue && localSources.some((s) => s.provider === prevValue)) {
+      providerSelect.value = prevValue
+    }
+  }
 
   // Custom paths
   const customPaths = snap.settings.customPaths || []

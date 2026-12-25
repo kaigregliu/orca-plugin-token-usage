@@ -2,12 +2,22 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   type FileScanCache,
   type UsageAdapter,
-  recordsToCompactBuckets
+  recordsToCompactBuckets,
+  resolveSqliteDbPath
 } from './adapters/index.ts'
 import { antigravityAdapter } from './adapters/antigravity.ts'
 import { claudeAdapter } from './adapters/claude.ts'
+import { clineAdapter, kilocodeAdapter, roocodeAdapter } from './adapters/cline-family.ts'
 import { codexAdapter } from './adapters/codex.ts'
+import { dshAdapter } from './adapters/dsh.ts'
+import { geminiCliAdapter } from './adapters/gemini-cli.ts'
+import { grokAdapter } from './adapters/grok.ts'
+import { hermesAdapter } from './adapters/hermes.ts'
 import { kimiAdapter } from './adapters/kimi.ts'
+import { minimaxAdapter } from './adapters/minimax.ts'
+import { mimocodeAdapter, opencodeAdapter } from './adapters/opencode-sqlite.ts'
+import { piAdapter } from './adapters/pi.ts'
+import { zcodeAdapter } from './adapters/zcode.ts'
 import {
   type OrcaEnrichmentData,
   buildOrcaFallbackBuckets,
@@ -16,6 +26,7 @@ import {
 } from './adapters/orca-fallback.ts'
 import { discoverSystemLocalPathsAsync } from './paths.ts'
 import { estimateCostUsd } from './pricing.ts'
+import { PROVIDER_LABELS, isLocalProviderEnabled } from './providers.ts'
 import type {
   AggregatedBucket,
   DailyHeatmapCell,
@@ -43,19 +54,25 @@ import type {
 export const PLUGIN_VERSION = '0.1.4'
 export const HEATMAP_DAYS = 365
 
-export const PROVIDER_LABELS: Record<ProviderId, string> = {
-  antigravity: 'Antigravity',
-  codex: 'Codex',
-  kimi: 'Kimi CLI',
-  claude: 'Claude Code',
-  orca: 'Orca Session Fallback'
-}
+export { PROVIDER_LABELS }
 
 export const ALL_LOCAL_ADAPTERS: readonly UsageAdapter[] = [
   antigravityAdapter,
   codexAdapter,
   kimiAdapter,
-  claudeAdapter
+  claudeAdapter,
+  grokAdapter,
+  opencodeAdapter,
+  zcodeAdapter,
+  hermesAdapter,
+  minimaxAdapter,
+  mimocodeAdapter,
+  geminiCliAdapter,
+  dshAdapter,
+  clineAdapter,
+  roocodeAdapter,
+  kilocodeAdapter,
+  piAdapter
 ]
 
 export interface LocalScanOutput {
@@ -75,19 +92,6 @@ export interface RunLocalScanOptions {
   adapters?: readonly UsageAdapter[]
 }
 
-function isProviderEnabled(provider: LocalProviderId, settings: PluginSettingsState): boolean {
-  switch (provider) {
-    case 'antigravity':
-      return settings.enableAntigravity
-    case 'codex':
-      return settings.enableCodex
-    case 'kimi':
-      return settings.enableKimi
-    case 'claude':
-      return settings.enableClaude
-  }
-}
-
 export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalScanOutput> {
   const {
     machineId,
@@ -102,6 +106,20 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     options.discoveredPaths ??
     (await discoverSystemLocalPathsAsync(settings.enableWslScan, settings.customPaths))
 
+  const activeOpenCodeEnvs = new Set<string>()
+  if (isLocalProviderEnabled('opencode', settings)) {
+    for (const d of discovered) {
+      if (
+        d.provider === 'opencode' &&
+        d.exists &&
+        resolveSqliteDbPath(d.path, 'opencode.db') !== null
+      ) {
+        activeOpenCodeEnvs.add(d.env)
+      }
+    }
+  }
+  const hasActiveOpenCodeDb = activeOpenCodeEnvs.size > 0
+
   const enabledLocalProviders = new Set<LocalProviderId>()
   const sources: SourceStatus[] = []
   const nextCache: FileScanCache = {}
@@ -112,7 +130,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   // Scan local adapters concurrently
   const adapterTasks = adapters.map(async (adapter) => {
     const providerPaths = discovered.filter((d) => d.provider === adapter.provider)
-    const enabled = isProviderEnabled(adapter.provider, settings)
+    const enabled = isLocalProviderEnabled(adapter.provider, settings)
     if (!enabled) {
       return {
         enabled: false,
@@ -126,7 +144,9 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       machineId,
       platform,
       sources: providerPaths,
-      cache
+      cache,
+      hasActiveOpenCodeDb,
+      activeOpenCodeEnvs
     })
     return {
       enabled: true,

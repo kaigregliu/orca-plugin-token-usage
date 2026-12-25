@@ -1,5 +1,6 @@
-export type ProviderId = 'antigravity' | 'codex' | 'kimi' | 'claude' | 'orca'
-export type LocalProviderId = Exclude<ProviderId, 'orca'>
+import type { LocalProviderId, ProviderId } from './providers.ts'
+
+export type { LocalProviderId, ProviderId }
 export type UsageOrigin = 'orca' | 'external'
 export type UsageGranularity = 'turn' | 'summary'
 export type TimeRangeId = 'today' | '7d' | '30d' | '90d' | 'all'
@@ -198,6 +199,7 @@ export interface PluginSettingsState {
   enableCodex: boolean
   enableKimi: boolean
   enableClaude: boolean
+  disabledProviders: LocalProviderId[]
   enableWslScan: boolean
   showCostEstimates: boolean
   showCostInStatusBar: boolean

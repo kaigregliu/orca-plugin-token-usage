@@ -73,7 +73,25 @@ describe('Strict JSON IPC and storage guarantees', () => {
 
   test('every worker RPC response, panel post, storage.set, and settings.set emits strictly valid JSON with multi-provider data', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-strict-'))
-    const envKeys = ['HOME', 'USERPROFILE', 'APPDATA', 'XDG_CONFIG_HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'] as const
+    const envKeys = [
+      'HOME',
+      'USERPROFILE',
+      'APPDATA',
+      'LOCALAPPDATA',
+      'XDG_CONFIG_HOME',
+      'XDG_DATA_HOME',
+      'CODEX_HOME',
+      'CLAUDE_CONFIG_DIR',
+      'GROK_HOME',
+      'OPENCODE_DATA_DIR',
+      'ZCODE_HOME',
+      'HERMES_HOME',
+      'MINIMAX_HOME',
+      'MIMOCODE_DATA_DIR',
+      'GEMINI_CLI_HOME',
+      'DSH_HOME',
+      'PI_CODING_AGENT_SESSION_DIR'
+    ] as const
     const prevEnv: Record<string, string | undefined> = {}
     for (const k of envKeys) prevEnv[k] = process.env[k]
 
@@ -82,9 +100,20 @@ describe('Strict JSON IPC and storage guarantees', () => {
     process.env.HOME = fakeHome
     process.env.USERPROFILE = fakeHome
     process.env.APPDATA = path.join(fakeHome, 'AppData', 'Roaming')
+    process.env.LOCALAPPDATA = path.join(fakeHome, 'AppData', 'Local')
     process.env.XDG_CONFIG_HOME = path.join(fakeHome, '.config')
+    process.env.XDG_DATA_HOME = path.join(fakeHome, '.local', 'share')
     process.env.CODEX_HOME = path.join(fakeHome, '.codex')
     process.env.CLAUDE_CONFIG_DIR = path.join(fakeHome, '.claude')
+    delete process.env.GROK_HOME
+    delete process.env.OPENCODE_DATA_DIR
+    delete process.env.ZCODE_HOME
+    delete process.env.HERMES_HOME
+    delete process.env.MINIMAX_HOME
+    delete process.env.MIMOCODE_DATA_DIR
+    delete process.env.GEMINI_CLI_HOME
+    delete process.env.DSH_HOME
+    delete process.env.PI_CODING_AGENT_SESSION_DIR
 
     try {
       // Seed real-shape fixtures for all 4 local providers (intentionally omitting optional branch/workspace fields)

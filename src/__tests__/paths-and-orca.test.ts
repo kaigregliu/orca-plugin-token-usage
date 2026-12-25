@@ -155,10 +155,10 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
           }
         ],
         [
-          'opencode-1',
+          'muse-1',
           {
-            sessionId: 'opencode-1',
-            agent: 'opencode',
+            sessionId: 'muse-1',
+            agent: 'muse',
             workspaceId: 'ws-1',
             hostId: 'local',
             branch: 'feat/v1',
@@ -184,8 +184,8 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
           running: false
         },
         {
-          sessionId: 'opencode-1',
-          agent: 'opencode',
+          sessionId: 'muse-1',
+          agent: 'muse',
           workspaceId: 'ws-1',
           hostId: 'local',
           branch: 'feat/v1',
@@ -236,7 +236,7 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
       platform: 'darwin'
     })
 
-    // Only opencode-1 should appear as fallback; codex-1 must not be double counted
+    // Only muse-1 should appear as fallback; codex-1 must not be double counted
     assert.equal(fallback.buckets.length, 1)
     assert.equal(fallback.buckets[0]!.provider, 'orca')
     assert.equal(fallback.buckets[0]!.granularity, 'summary')
@@ -249,6 +249,7 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
       enableCodex: true,
       enableKimi: true,
       enableClaude: true,
+      disabledProviders: [],
       enableWslScan: false,
       showCostEstimates: false,
       showCostInStatusBar: false,
@@ -307,7 +308,7 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
 
     const csv = buildExportData(snap, 'csv')
     assert.ok(csv.content.includes('gpt-6.3-astra'))
-    assert.ok(csv.content.includes('opencode (Orca summary)'))
+    assert.ok(csv.content.includes('muse (Orca summary)'))
   })
 
   test('Orca fallback never re-injects disabled local providers and enrichBucketsWithOrca never flips external sessions', () => {

@@ -844,6 +844,47 @@ code,
   gap: 8px;
 }
 
+.undetected-sources {
+  border: 1px dashed var(--orca-border, #27272a);
+  border-radius: var(--orca-radius, 6px);
+  padding: 6px 8px;
+  background: color-mix(in srgb, var(--orca-muted, #1f2228) 28%, transparent);
+}
+
+.undetected-sources-summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--orca-muted-foreground, #a1a1aa);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.undetected-sources-summary::-webkit-details-marker {
+  display: none;
+}
+
+.undetected-sources-summary::before {
+  content: '▸';
+  font-size: 10px;
+  transition: transform 0.12s ease;
+}
+
+.undetected-sources[open] > .undetected-sources-summary::before {
+  transform: rotate(90deg);
+}
+
+.undetected-sources-summary:hover {
+  color: var(--orca-foreground, #f4f4f5);
+}
+
+.undetected-sources-body {
+  margin-top: 8px;
+}
+
 .path-list {
   display: flex;
   flex-direction: column;

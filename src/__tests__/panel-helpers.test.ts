@@ -18,7 +18,14 @@ import {
 import { HEATMAP_DAYS, PLUGIN_VERSION, buildDashboardSnapshot } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
 import { cloneDefaultPricing } from '../pricing.ts'
+import { LOCAL_PROVIDER_IDS } from '../providers.ts'
 import * as workerMain from '../worker.ts'
+
+const ALL_NEW_PROVIDERS_DISABLED_JSON = JSON.stringify(
+  LOCAL_PROVIDER_IDS.filter(
+    (id) => id !== 'antigravity' && id !== 'codex' && id !== 'kimi' && id !== 'claude'
+  )
+)
 
 function buildDaysWindow(endIsoDay: string, daysCount: number): { day: string }[] {
   const endMs = Date.parse(`${endIsoDay}T00:00:00Z`)
@@ -91,6 +98,7 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
         enableCodex: false,
         enableKimi: false,
         enableClaude: false,
+        disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
         enableWslScan: false,
         showCostEstimates: false,
         showCostInStatusBar: false,
@@ -252,6 +260,7 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
         enableCodex: true,
         enableKimi: true,
         enableClaude: true,
+        disabledProviders: [],
         enableWslScan: false,
         showCostEstimates: false,
         showCostInStatusBar: false,
