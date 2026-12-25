@@ -16,8 +16,11 @@ import {
 import { toStrictJson } from './json.ts'
 import {
   type CachedPeerSnapshot,
+  DEFAULT_PEER_PULL_TIMEOUT_MS,
+  DEFAULT_PEER_TEST_TIMEOUT_MS,
   type PeerStorageAdapter,
   discoverPairedOrcaPeers,
+  extractPeerUrlMatchKeys,
   filterUnaddedDiscoveredPeers,
   isValidHttpBaseUrl,
   normalizePeerBaseUrl,
@@ -76,6 +79,8 @@ interface WorkerRuntime {
   sources: SourceStatus[]
   peerStatuses: PeerStatus[]
   peerSnapshots: CachedPeerSnapshot[]
+  peerPullSeq: Map<string, number>
+  nextPeerPullSeq: number
   lastScanAt: number | null
   secretsProtection: 'os-keyring' | 'unavailable'
   disposed: boolean
@@ -556,19 +561,155 @@ async function updateStatusBar(rt: WorkerRuntime): Promise<{ todayTokens: number
   return { todayTokens, todayCostUsd }
 }
 
-async function syncPeerServer(rt: WorkerRuntime): Promise<void> {
-  let token: string | null = null
+async function readPeerAuthToken(rt: WorkerRuntime): Promise<string | null> {
   try {
-    token = await rt.orca.secrets.get(SECRET_KEYS.peerAuthToken)
+    return await rt.orca.secrets.get(SECRET_KEYS.peerAuthToken)
   } catch {
-    token = null
+    return null
   }
+}
+
+async function syncPeerServer(rt: WorkerRuntime): Promise<void> {
+  const token = await readPeerAuthToken(rt)
   await rt.peerServer.reconfigure({
     enabled: rt.settings.peerServerEnabled,
     host: rt.settings.peerServerHost,
     port: rt.settings.peerServerPort,
     token
   })
+}
+
+async function pullAndMergeRemotePeers(
+  rt: WorkerRuntime,
+  peersToPull: RemotePeerConfig[]
+): Promise<void> {
+  if (rt.disposed) return
+
+  if (rt.settings.remotePeers.length === 0) {
+    rt.peerStatuses = []
+    rt.peerSnapshots = []
+    return
+  }
+
+  if (peersToPull.length === 0) return
+
+  const token = await readPeerAuthToken(rt)
+  const seqByPeerId = new Map<string, number>()
+  for (const peer of peersToPull) {
+    const seq = ++rt.nextPeerPullSeq
+    rt.peerPullSeq.set(peer.id, seq)
+    seqByPeerId.set(peer.id, seq)
+  }
+
+  const peerSync = await pullRemotePeers({
+    peers: peersToPull,
+    token,
+    storage: createPeerStorageAdapter(rt.orca),
+    timeoutMs: DEFAULT_PEER_PULL_TIMEOUT_MS
+  })
+
+  if (rt.disposed) return
+
+  const activeIds = new Set(rt.settings.remotePeers.map((p) => p.id))
+  const freshStatusById = new Map<string, PeerStatus>()
+  for (const st of peerSync.statuses) {
+    if (activeIds.has(st.id) && rt.peerPullSeq.get(st.id) === seqByPeerId.get(st.id)) {
+      freshStatusById.set(st.id, st)
+    }
+  }
+
+  const freshSnapshotById = new Map<string, CachedPeerSnapshot>()
+  for (const snap of peerSync.snapshots) {
+    if (
+      activeIds.has(snap.peerId) &&
+      rt.peerPullSeq.get(snap.peerId) === seqByPeerId.get(snap.peerId)
+    ) {
+      freshSnapshotById.set(snap.peerId, snap)
+    }
+  }
+
+  const existingStatusById = new Map(rt.peerStatuses.map((s) => [s.id, s]))
+  const nextStatuses: PeerStatus[] = []
+  for (const cfg of rt.settings.remotePeers) {
+    const fresh = freshStatusById.get(cfg.id)
+    if (fresh) {
+      nextStatuses.push(fresh)
+    } else {
+      const existing = existingStatusById.get(cfg.id)
+      if (existing) nextStatuses.push(existing)
+    }
+  }
+  rt.peerStatuses = nextStatuses
+
+  const committedPeerIds = new Set(freshStatusById.keys())
+  const nextSnapshots = rt.peerSnapshots.filter(
+    (s) => activeIds.has(s.peerId) && !committedPeerIds.has(s.peerId)
+  )
+  for (const snap of freshSnapshotById.values()) {
+    nextSnapshots.push(snap)
+  }
+  rt.peerSnapshots = nextSnapshots
+}
+
+async function refreshRemotePeersOnly(
+  rt: WorkerRuntime,
+  options: { targetPeerIds?: ReadonlySet<string> } = {}
+): Promise<PeerStatus[]> {
+  if (rt.disposed) return rt.peerStatuses
+
+  const configured = rt.settings.remotePeers
+  if (configured.length === 0) {
+    rt.peerStatuses = []
+    rt.peerSnapshots = []
+    await updateStatusBar(rt)
+    return rt.peerStatuses
+  }
+
+  const peersToPull = options.targetPeerIds
+    ? configured.filter((p) => options.targetPeerIds!.has(p.id))
+    : configured
+
+  if (peersToPull.length === 0) {
+    return rt.peerStatuses
+  }
+
+  await pullAndMergeRemotePeers(rt, peersToPull)
+  if (rt.disposed) return rt.peerStatuses
+
+  const { todayTokens, todayCostUsd } = await updateStatusBar(rt)
+  rt.orca.panels.post(
+    'usage.updated',
+    toStrictJson({
+      lastScanAt: rt.lastScanAt ?? Date.now(),
+      todayTokens,
+      todayCostUsd
+    }) as { lastScanAt: number; todayTokens: number; todayCostUsd: number }
+  )
+  return rt.peerStatuses
+}
+
+function findMatchingConfiguredPeers(
+  configured: readonly RemotePeerConfig[],
+  baseUrl: string,
+  peerId?: string
+): RemotePeerConfig[] {
+  const targetKeys = extractPeerUrlMatchKeys(baseUrl)
+  const matched: RemotePeerConfig[] = []
+  for (const peer of configured) {
+    if (peerId && peer.id === peerId) {
+      matched.push(peer)
+      continue
+    }
+    const keys = extractPeerUrlMatchKeys(peer.baseUrl)
+    if (
+      (targetKeys.normalizedBaseUrl !== '' &&
+        keys.normalizedBaseUrl === targetKeys.normalizedBaseUrl) ||
+      (targetKeys.hostPort !== null && keys.hostPort === targetKeys.hostPort)
+    ) {
+      matched.push(peer)
+    }
+  }
+  return matched
 }
 
 async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Promise<void> {
@@ -595,23 +736,10 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
     await saveFileCache(rt.orca, localRes.updatedCache)
 
     if (settingsSnapshot.remotePeers.length > 0) {
-      let token: string | null = null
-      try {
-        token = await rt.orca.secrets.get(SECRET_KEYS.peerAuthToken)
-      } catch {
-        token = null
-      }
-      const peerSync = await pullRemotePeers({
-        peers: settingsSnapshot.remotePeers,
-        token,
-        storage: createPeerStorageAdapter(rt.orca),
-        timeoutMs: 4000
-      })
+      await pullAndMergeRemotePeers(rt, settingsSnapshot.remotePeers)
       if (rt.disposed || runGeneration !== rt.scanGeneration) {
         return
       }
-      rt.peerStatuses = peerSync.statuses
-      rt.peerSnapshots = peerSync.snapshots
     } else {
       rt.peerStatuses = []
       rt.peerSnapshots = []
@@ -835,15 +963,23 @@ function registerHandlers(rt: WorkerRuntime): void {
         await orca.secrets.delete(SECRET_KEYS.peerAuthToken)
       }
       await syncPeerServer(rt)
+      const peers =
+        rt.settings.remotePeers.length > 0
+          ? await refreshRemotePeersOnly(rt)
+          : rt.peerStatuses
       const status = rt.peerServer.getStatus()
-      return { ok: true as const, hasToken: status.hasToken, status }
+      return { ok: true as const, hasToken: status.hasToken, status, peers }
     }),
 
     handleStrict('peer.generateToken', async () => {
       const token = crypto.randomBytes(24).toString('base64url')
       await orca.secrets.set(SECRET_KEYS.peerAuthToken, token)
       await syncPeerServer(rt)
-      return { ok: true as const, token, status: rt.peerServer.getStatus() }
+      const peers =
+        rt.settings.remotePeers.length > 0
+          ? await refreshRemotePeersOnly(rt)
+          : rt.peerStatuses
+      return { ok: true as const, token, status: rt.peerServer.getStatus(), peers }
     }),
 
     handleStrict('peer.saveRemotes', async ({ peers }) => {
@@ -857,14 +993,31 @@ function registerHandlers(rt: WorkerRuntime): void {
       return { ok: true as const, peers: rt.peerStatuses }
     }),
 
-    handleStrict('peer.testConnection', async ({ baseUrl }) => {
-      let token: string | null = null
-      try {
-        token = await orca.secrets.get(SECRET_KEYS.peerAuthToken)
-      } catch {
-        token = null
+    handleStrict('peer.testConnection', async ({ baseUrl, peerId }) => {
+      const token = await readPeerAuthToken(rt)
+      const res = await testPeerConnection({
+        baseUrl,
+        token,
+        timeoutMs: DEFAULT_PEER_TEST_TIMEOUT_MS
+      })
+      if (res.ok) {
+        const matched = findMatchingConfiguredPeers(
+          rt.settings.remotePeers,
+          baseUrl,
+          peerId
+        )
+        if (matched.length > 0) {
+          const updated = await refreshRemotePeersOnly(rt, {
+            targetPeerIds: new Set(matched.map((p) => p.id))
+          })
+          const primaryId = peerId ?? matched[0]!.id
+          const peerStatus = updated.find((s) => s.id === primaryId)
+          if (peerStatus) {
+            return { ...res, peerStatus }
+          }
+        }
       }
-      return testPeerConnection({ baseUrl, token, timeoutMs: 4000 })
+      return res
     }),
 
     handleStrict('peer.discoverOrca', async () => {
@@ -980,6 +1133,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     sources: [],
     peerStatuses: [],
     peerSnapshots: [],
+    peerPullSeq: new Map(),
+    nextPeerPullSeq: 0,
     lastScanAt: null,
     secretsProtection,
     disposed: false

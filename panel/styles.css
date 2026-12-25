@@ -986,6 +986,89 @@ code,
   padding-left: 19px;
 }
 
+.token-sync-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--orca-radius, 6px);
+  border: 1px solid color-mix(in srgb, var(--tu-warn) 55%, var(--tu-border));
+  border-left: 3px solid var(--tu-warn);
+  background: color-mix(in srgb, var(--tu-warn) 12%, var(--tu-card));
+  color: var(--tu-fg);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.token-sync-notice-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--tu-warn-fg);
+}
+
+.generated-token-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--orca-radius, 6px);
+  border: 1px solid color-mix(in srgb, var(--tu-ok) 65%, transparent);
+  border-left: 3px solid var(--tu-ok);
+  background: color-mix(in srgb, var(--tu-ok) 14%, var(--tu-card));
+  color: var(--tu-fg);
+  font-size: 11.5px;
+}
+
+.generated-token-banner-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.35;
+}
+
+.generated-token-banner-title {
+  font-weight: 600;
+  color: var(--tu-ok-fg);
+}
+
+.peer-error-detail {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 5px 8px;
+  border-radius: calc(var(--orca-radius, 6px) - 1px);
+  background: color-mix(in srgb, var(--tu-warn) 10%, var(--tu-card));
+  border: 1px solid color-mix(in srgb, var(--tu-warn) 38%, transparent);
+  color: var(--tu-warn-fg);
+  word-break: break-word;
+}
+
+.peer-error-detail.is-auth-error {
+  background: color-mix(in srgb, var(--tu-err) 11%, var(--tu-card));
+  border-color: color-mix(in srgb, var(--tu-err) 45%, transparent);
+  color: var(--tu-err-fg);
+  font-weight: 500;
+}
+
+.peer-test-detail {
+  font-size: 11px;
+  color: var(--tu-muted-fg);
+  word-break: break-word;
+}
+
+.peer-test-detail.is-ok {
+  color: var(--tu-ok-fg);
+}
+
+.peer-test-detail.is-err {
+  color: var(--tu-err-fg);
+}
+
 .peer-feedback {
   display: flex;
   align-items: flex-start;

@@ -6,7 +6,10 @@ import {
   computeVisibleHeatmapWeeks,
   filterUnaddedDiscoveredPeers,
   formatDiscoveryToastMessage,
+  formatPeerErrorBadge,
+  formatPeerErrorReason,
   formatSuggestedHostLabel,
+  isUnauthorizedPeerError,
   savePeerServerWithOptionalToken,
   sliceHeatmapCellsToWeeks
 } from './panel-helpers.js'
@@ -27,6 +30,8 @@ const state = {
   lastAddedPeerId: null,
   scrollToAddedPeerId: null,
   discoveredPeers: [],
+  autoDiscoverAttempted: false,
+  discoveringPeers: false,
   heatmapVisibleWeeks: null,
   heatmapResizeRaf: null,
   dirtyServerForm: false,
@@ -90,7 +95,12 @@ function setLoading(loading) {
   $('btnRefresh').disabled = loading
 }
 
-async function fetchDashboard(forceRefresh = false, forceFull = false, isBackgroundUpdate = false) {
+async function fetchDashboard(
+  forceRefresh = false,
+  forceFull = false,
+  isBackgroundUpdate = false,
+  fetchOptions = {}
+) {
   setLoading(true)
   if (!state.snapshot) {
     $('lastScanLabel').textContent = 'Scanning…'
@@ -104,6 +114,31 @@ async function fetchDashboard(forceRefresh = false, forceFull = false, isBackgro
         })
       : await orca.plugin.request('usage.getDashboard', state.query)
     state.snapshot = snap
+
+    // Clear stale test results once a peer transitions cleanly to online on refresh
+    const preserveId = fetchOptions.preserveTestFeedbackForPeerId || null
+    const now = Date.now()
+    for (const p of snap.peers || []) {
+      if (p.status === 'online') {
+        const fb = state.peerTestFeedback[p.id]
+        if (fb) {
+          const keepFreshSuccess =
+            p.id === preserveId ||
+            (fb.ok === true && !forceRefresh && now - fb.ts < 5000)
+          if (!keepFreshSuccess) {
+            delete state.peerTestFeedback[p.id]
+          }
+        }
+        if (
+          state.peerAddFeedback &&
+          state.peerAddFeedback.variant === 'warning' &&
+          state.peerAddFeedback.peerId === p.id
+        ) {
+          state.peerAddFeedback = null
+        }
+      }
+    }
+
     $('loadErrorBanner').classList.add('hidden')
     switchTab(state.tab)
     renderAll({ preserveInputs: isBackgroundUpdate })
@@ -748,6 +783,7 @@ function renderSourcesAndPeers(snap, options = {}) {
   tokBadge.textContent = ps.hasToken ? 'Configured' : 'Not Set'
   $('secretsUnavailableWarn').classList.toggle('hidden', snap.secretsProtection !== 'unavailable')
   $('btnCopyGeneratedToken').classList.toggle('hidden', !state.lastGeneratedToken)
+  $('generatedTokenBanner').classList.toggle('hidden', !state.lastGeneratedToken)
 
   // Discovered Orca peers (always filtered against currently configured remote peers)
   const remoteConfigs = snap.settings.remotePeers || []
@@ -784,23 +820,44 @@ function renderSourcesAndPeers(snap, options = {}) {
   const remoteListEl = $('remotePeersList')
   remoteListEl.innerHTML =
     remoteConfigs.length === 0
-      ? '<div class="muted-xs">No remote peers configured yet. Add a machine or click Discover Paired Orca.</div>'
+      ? '<div class="muted-xs">No remote peers configured yet. Click Discover Paired Orca to add paired machines.</div>'
       : remoteConfigs
           .map((cfg) => {
             const st = statusById.get(cfg.id)
             const isJustAdded = Boolean(state.lastAddedPeerId && cfg.id === state.lastAddedPeerId)
             let statusHtml = '<span class="badge badge-muted">Pending</span>'
+            let errorDetailHtml = ''
             if (!cfg.enabled || st?.status === 'disabled') {
               statusHtml = '<span class="badge badge-muted">Disabled</span>'
             } else if (st?.status === 'online') {
               statusHtml = `<span class="badge badge-ok">Online · ${formatRelativeTime(st.lastSyncedAt)}</span>`
             } else if (st?.status === 'offline') {
               statusHtml = `<span class="badge badge-warn">Offline (last synced ${formatRelativeTime(st.lastSyncedAt)})</span>`
+              const reason = formatPeerErrorReason(st.error)
+              if (reason) {
+                const authCls = isUnauthorizedPeerError(st.error) ? ' is-auth-error' : ''
+                errorDetailHtml = `<div class="peer-error-detail${authCls}">${escapeHtml(reason)}</div>`
+              }
             } else if (st?.status === 'error') {
-              statusHtml = `<span class="badge badge-err">${escapeHtml(st.error || 'Error')}</span>`
+              const badgeText = formatPeerErrorBadge(st.error)
+              statusHtml = `<span class="badge badge-err">${escapeHtml(badgeText)}</span>`
+              const reason = formatPeerErrorReason(st.error)
+              if (reason && (reason !== badgeText || isUnauthorizedPeerError(st.error))) {
+                const authCls = isUnauthorizedPeerError(st.error) ? ' is-auth-error' : ''
+                errorDetailHtml = `<div class="peer-error-detail${authCls}">${escapeHtml(reason)}</div>`
+              }
             }
             const fb = state.peerTestFeedback[cfg.id]
-            const fbHtml = fb ? `<div class="muted-xs">${escapeHtml(fb)}</div>` : ''
+            const fbClass = fb
+              ? fb.ok === true
+                ? ' is-ok'
+                : fb.ok === false
+                  ? ' is-err'
+                  : ''
+              : ''
+            const fbHtml = fb?.text
+              ? `<div class="peer-test-detail${fbClass}">${escapeHtml(fb.text)}</div>`
+              : ''
             const addedBadge = isJustAdded
               ? '<span class="badge badge-just-added">Just added</span>'
               : ''
@@ -820,6 +877,7 @@ function renderSourcesAndPeers(snap, options = {}) {
                   <button type="button" class="btn btn-danger btn-sm remove-peer-btn" data-id="${escapeHtml(cfg.id)}">Remove</button>
                 </span>
               </div>
+              ${errorDetailHtml}
               ${fbHtml}
             </div>`
           })
@@ -889,6 +947,56 @@ function switchTab(tab) {
   $('filterBar').classList.toggle('hidden', tab !== 'overview')
   if (tab === 'overview' && state.snapshot) {
     scheduleHeatmapResizeCheck()
+  }
+  if (tab === 'sources' && state.snapshot && !state.autoDiscoverAttempted) {
+    state.autoDiscoverAttempted = true
+    void discoverPairedPeers({ silent: true })
+  }
+}
+
+async function discoverPairedPeers({ silent = false } = {}) {
+  if (state.discoveringPeers) return
+  state.discoveringPeers = true
+  const btn = $('btnDiscoverPeers')
+  if (btn) btn.disabled = true
+  try {
+    const res = await orca.plugin.request('peer.discoverOrca')
+    const configured = state.snapshot?.settings?.remotePeers || []
+    const { unadded, alreadyAddedCount: panelFilteredCount } = filterUnaddedDiscoveredPeers(
+      res.peers || [],
+      configured
+    )
+    const totalAlreadyAdded =
+      (Number(res.alreadyConfiguredCount) || 0) + panelFilteredCount
+    state.discoveredPeers = unadded
+    if (state.snapshot) {
+      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
+    }
+    if (!silent) {
+      const toast = formatDiscoveryToastMessage(
+        unadded.length,
+        totalAlreadyAdded,
+        res.warning
+      )
+      showToast(toast.message, toast.isError)
+    }
+  } catch (err) {
+    if (!silent) {
+      showToast(`Discovery failed: ${err?.message || err}`, true)
+    }
+  } finally {
+    state.discoveringPeers = false
+    if (btn) btn.disabled = false
+  }
+}
+
+async function copyGeneratedToken() {
+  if (!state.lastGeneratedToken) return
+  try {
+    await navigator.clipboard.writeText(state.lastGeneratedToken)
+    showToast('Copied Bearer token — paste this exact token onto your other machines.')
+  } catch {
+    showToast('Select the token field to copy manually')
   }
 }
 
@@ -1086,6 +1194,7 @@ function wireEvents() {
       if (savedToken) {
         $('inputBearerToken').value = ''
         state.lastGeneratedToken = ''
+        state.peerTestFeedback = {}
       }
       state.dirtyServerForm = false
       updateServerDirtyIndicator()
@@ -1110,6 +1219,7 @@ function wireEvents() {
       await orca.plugin.request('peer.setToken', { token })
       $('inputBearerToken').value = ''
       state.lastGeneratedToken = ''
+      state.peerTestFeedback = {}
       updateServerDirtyIndicator()
       await fetchDashboard(false)
       showToast(token ? 'Saved Bearer token to encrypted Secrets' : 'Cleared Bearer token')
@@ -1122,46 +1232,22 @@ function wireEvents() {
     try {
       const res = await orca.plugin.request('peer.generateToken')
       state.lastGeneratedToken = res.token
+      state.peerTestFeedback = {}
       $('inputBearerToken').value = res.token
       updateServerDirtyIndicator()
       await fetchDashboard(false)
-      showToast('Generated & saved Bearer token. Click Copy to share with peer machines.')
+      showToast('Generated & saved Bearer token. Copy and paste this exact token onto your other machines.')
     } catch (err) {
       showToast(`Token generation failed: ${err?.message || err}`, true)
     }
   })
 
-  $('btnCopyGeneratedToken').addEventListener('click', async () => {
-    if (!state.lastGeneratedToken) return
-    try {
-      await navigator.clipboard.writeText(state.lastGeneratedToken)
-      showToast('Copied Bearer token to clipboard')
-    } catch {
-      showToast('Select the token field to copy manually')
-    }
-  })
+  $('btnCopyGeneratedToken').addEventListener('click', () => void copyGeneratedToken())
+  $('btnCopyGeneratedBannerToken').addEventListener('click', () => void copyGeneratedToken())
 
-  $('btnDiscoverPeers').addEventListener('click', async () => {
-    try {
-      const res = await orca.plugin.request('peer.discoverOrca')
-      const configured = state.snapshot?.settings?.remotePeers || []
-      const { unadded, alreadyAddedCount: panelFilteredCount } = filterUnaddedDiscoveredPeers(
-        res.peers || [],
-        configured
-      )
-      const totalAlreadyAdded =
-        (Number(res.alreadyConfiguredCount) || 0) + panelFilteredCount
-      state.discoveredPeers = unadded
-      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
-      const toast = formatDiscoveryToastMessage(
-        unadded.length,
-        totalAlreadyAdded,
-        res.warning
-      )
-      showToast(toast.message, toast.isError)
-    } catch (err) {
-      showToast(`Discovery failed: ${err?.message || err}`, true)
-    }
+  $('btnDiscoverPeers').addEventListener('click', () => {
+    state.autoDiscoverAttempted = true
+    void discoverPairedPeers({ silent: false })
   })
 
   $('showCostToggle').addEventListener('change', async (ev) => {
@@ -1246,19 +1332,6 @@ function wireEvents() {
     }
   })
 
-  $('addPeerForm').addEventListener('submit', async (ev) => {
-    ev.preventDefault()
-    if (!state.snapshot) return
-    const name = $('peerNameInput').value.trim()
-    const baseUrl = $('peerUrlInput').value.trim().replace(/\/+$/, '')
-    if (!name || !baseUrl) return
-    const ok = await addRemotePeer({ name, baseUrl, fromDiscovered: false })
-    if (ok) {
-      $('peerNameInput').value = ''
-      $('peerUrlInput').value = ''
-    }
-  })
-
   $('remotePeersList').addEventListener('click', async (ev) => {
     if (!state.snapshot) return
     const removeBtn = ev.target.closest('.remove-peer-btn')
@@ -1272,6 +1345,7 @@ function wireEvents() {
           state.lastAddedPeerId = null
           state.peerAddFeedback = null
         }
+        delete state.peerTestFeedback[removedId]
         await orca.plugin.request('peer.saveRemotes', { peers: next })
         await fetchDashboard(false)
         showToast('Removed peer')
@@ -1283,19 +1357,37 @@ function wireEvents() {
     const testBtn = ev.target.closest('.test-peer-btn')
     if (testBtn) {
       const id = testBtn.dataset.id
-      state.peerTestFeedback[id] = 'Testing…'
+      state.peerTestFeedback[id] = { text: 'Testing…', ok: null, ts: Date.now() }
       renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
       try {
         const res = await orca.plugin.request('peer.testConnection', {
           baseUrl: testBtn.dataset.url,
           peerId: id
         })
-        state.peerTestFeedback[id] = res.ok
-          ? `Connected to ${res.meta?.alias || 'peer'} (${res.meta?.platform}) in ${res.latencyMs}ms`
-          : `Failed: ${res.error || 'Unreachable'}`
+        if (res.ok) {
+          state.peerTestFeedback[id] = {
+            text: `Connected to ${res.meta?.alias || 'peer'} (${res.meta?.platform}) in ${res.latencyMs}ms`,
+            ok: true,
+            ts: Date.now()
+          }
+          await fetchDashboard(false, false, false, {
+            preserveTestFeedbackForPeerId: id
+          })
+          return
+        }
+        state.peerTestFeedback[id] = {
+          text: `Failed: ${formatPeerErrorReason(res.error || 'Unreachable')}`,
+          ok: false,
+          ts: Date.now()
+        }
       } catch (err) {
-        state.peerTestFeedback[id] = `Failed: ${err?.message || err}`
-        showToast(`Peer connection test failed: ${err?.message || err}`, true)
+        const msg = formatPeerErrorReason(err?.message || err)
+        state.peerTestFeedback[id] = {
+          text: `Failed: ${msg}`,
+          ok: false,
+          ts: Date.now()
+        }
+        showToast(`Peer connection test failed: ${msg}`, true)
       }
       renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
     }

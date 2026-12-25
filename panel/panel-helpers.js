@@ -186,6 +186,37 @@ export async function savePeerServerWithOptionalToken(options) {
   return { savedToken, serverRes }
 }
 
+export const PEER_TOKEN_MISMATCH_MESSAGE =
+  'Unauthorized (401) — Token mismatch. Paste the exact same Shared Bearer Token on both machines.'
+
+export function isUnauthorizedPeerError(error) {
+  return /\b401\b|unauthorized/i.test(String(error || ''))
+}
+
+/**
+ * Formats a peer sync or connection error into a clear, actionable reason.
+ * Upgrades any 401 / Unauthorized message into explicit token-mismatch guidance.
+ */
+export function formatPeerErrorReason(error) {
+  const raw = String(error || '').trim()
+  if (!raw) return ''
+  if (isUnauthorizedPeerError(raw)) {
+    return PEER_TOKEN_MISMATCH_MESSAGE
+  }
+  return raw
+}
+
+/**
+ * Produces a concise status badge label for a peer in `error` state while full detail
+ * renders cleanly on the row below.
+ */
+export function formatPeerErrorBadge(error) {
+  const raw = String(error || '').trim()
+  if (!raw) return 'Error'
+  if (isUnauthorizedPeerError(raw)) return 'Unauthorized (401)'
+  return raw.length <= 28 ? raw : 'Error'
+}
+
 /**
  * Builds high-visibility inline feedback for the Remote Peer Machines card after adding a peer.
  * Distinguishes online peers (success), saved-but-unreachable/offline peers (warning),
@@ -229,8 +260,9 @@ export function buildPeerAddFeedback(addedPeer, peerStatuses, savedRemotePeers) 
   }
 
   const resolvedUrl = st?.baseUrl || baseUrl
-  const reason = st?.error
-    ? st.error
+  const formattedError = formatPeerErrorReason(st?.error)
+  const reason = formattedError
+    ? formattedError
     : st?.status === 'offline'
       ? 'Peer is offline; cached data will be used when available.'
       : 'Peer did not respond yet. Verify its Peer HTTP server and shared Bearer token, then click Test.'
