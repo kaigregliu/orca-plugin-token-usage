@@ -432,7 +432,7 @@ describe('Token Usage Orca Worker integration', () => {
         machineId: 'mac-mini-sync-test',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.4',
+        version: '0.1.5',
         providers: ['codex'],
         lastScanAt: nowMs
       }),
@@ -565,7 +565,7 @@ describe('Token Usage Orca Worker integration', () => {
         machineId: 'win-13600kf-test',
         alias: '13600KF',
         platform: 'win32',
-        version: '0.1.4',
+        version: '0.1.5',
         providers: ['antigravity'],
         lastScanAt: nowMs
       }),

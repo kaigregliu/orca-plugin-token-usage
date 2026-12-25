@@ -1,15 +1,36 @@
 {
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "id": "token-usage",
   "name": "Token Usage",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI / Code, Claude Code, Grok Build (Cursor), OpenCode, GLM / ZCode, Hermes Agent, MiniMax Code, MiMo Code, Gemini CLI, DeepSeek Harness, Cline, Roo Code, Kilo Code, Pi / OMP, WSL, and peer Orca machines.",
   "author": {
     "name": "kaigregliu",
     "url": "https://github.com/kaigregliu"
   },
   "repository": "https://github.com/kaigregliu/orca-plugin-token-usage",
+  "homepage": "https://github.com/kaigregliu/orca-plugin-token-usage",
   "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Token Usage panel showing multi-machine KPIs, a dynamic daily activity heatmap, token distribution, and provider breakdowns."
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-overview-dark.png",
+      "alt": "Dark theme Overview with multi-machine filters, KPI cards, responsive daily heatmap, and provider and model breakdowns."
+    },
+    {
+      "path": "assets/screenshot-sources-peers.png",
+      "alt": "Sources and Peers tab showing local log sources, Windows WSL, Peer HTTP server with shared Bearer token sync, and a connected peer."
+    },
+    {
+      "path": "assets/screenshot-light-cost.png",
+      "alt": "Light theme view with optional USD cost estimates enabled alongside the editable model pricing table."
+    }
+  ],
   "engines": {
     "orca": ">=1.4.300"
   },
