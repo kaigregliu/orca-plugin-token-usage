@@ -138,6 +138,102 @@ export const DEFAULT_PRICING_TABLE: PricingTable = {
     outputPer1M: 2.5,
     reasoningPer1M: 2.5
   },
+  // xAI / Grok models
+  'grok-4.7': {
+    inputPer1M: 2.0,
+    cacheReadPer1M: 0.5,
+    cacheWritePer1M: 2.0,
+    outputPer1M: 6.0,
+    reasoningPer1M: 6.0
+  },
+  'grok-4': {
+    inputPer1M: 3.0,
+    cacheReadPer1M: 0.75,
+    cacheWritePer1M: 3.0,
+    outputPer1M: 15.0,
+    reasoningPer1M: 15.0
+  },
+  'grok-3': {
+    inputPer1M: 3.0,
+    cacheReadPer1M: 0.75,
+    cacheWritePer1M: 3.0,
+    outputPer1M: 15.0,
+    reasoningPer1M: 15.0
+  },
+  'grok-code': {
+    inputPer1M: 0.2,
+    cacheReadPer1M: 0.02,
+    cacheWritePer1M: 0.2,
+    outputPer1M: 1.5,
+    reasoningPer1M: 1.5
+  },
+  // Zhipu / GLM models
+  'glm-5': {
+    inputPer1M: 1.0,
+    cacheReadPer1M: 0.2,
+    cacheWritePer1M: 1.0,
+    outputPer1M: 3.2,
+    reasoningPer1M: 3.2
+  },
+  'glm-4.7': {
+    inputPer1M: 0.6,
+    cacheReadPer1M: 0.11,
+    cacheWritePer1M: 0.6,
+    outputPer1M: 2.2,
+    reasoningPer1M: 2.2
+  },
+  'glm-4.5': {
+    inputPer1M: 0.6,
+    cacheReadPer1M: 0.11,
+    cacheWritePer1M: 0.6,
+    outputPer1M: 2.2,
+    reasoningPer1M: 2.2
+  },
+  // MiniMax models
+  'minimax-m2.7': {
+    inputPer1M: 0.3,
+    cacheReadPer1M: 0.03,
+    cacheWritePer1M: 0.375,
+    outputPer1M: 1.2,
+    reasoningPer1M: 1.2
+  },
+  'minimax-m2': {
+    inputPer1M: 0.3,
+    cacheReadPer1M: 0.03,
+    cacheWritePer1M: 0.375,
+    outputPer1M: 1.2,
+    reasoningPer1M: 1.2
+  },
+  // DeepSeek models
+  'deepseek-v4': {
+    inputPer1M: 0.55,
+    cacheReadPer1M: 0.14,
+    cacheWritePer1M: 0.55,
+    outputPer1M: 2.19,
+    reasoningPer1M: 2.19
+  },
+  'deepseek-r1': {
+    inputPer1M: 0.55,
+    cacheReadPer1M: 0.14,
+    cacheWritePer1M: 0.55,
+    outputPer1M: 2.19,
+    reasoningPer1M: 2.19
+  },
+  'deepseek-v3': {
+    inputPer1M: 0.27,
+    cacheReadPer1M: 0.07,
+    cacheWritePer1M: 0.27,
+    outputPer1M: 1.1,
+    reasoningPer1M: 1.1
+  },
+  // Xiaomi / MiMo models
+  'mimo': {
+    inputPer1M: 0.2,
+    cacheReadPer1M: 0.04,
+    cacheWritePer1M: 0.2,
+    outputPer1M: 0.8,
+    reasoningPer1M: 0.8
+  },
   // Local / Open-weight models (default 0 unless customized)
   'qwen': {
     inputPer1M: 0.0,
@@ -239,6 +335,11 @@ export function resolveModelPricing(model: string, table: PricingTable): ModelPr
     return table['gpt-5'] ?? DEFAULT_PRICING_TABLE['gpt-5']!
   }
   if (matchesModelKey(norm, 'kimi')) return table['kimi-for-coding'] ?? DEFAULT_PRICING_TABLE['kimi-for-coding']!
+  if (matchesModelKey(norm, 'grok')) return table['grok-4'] ?? DEFAULT_PRICING_TABLE['grok-4']!
+  if (matchesModelKey(norm, 'glm')) return table['glm-5'] ?? DEFAULT_PRICING_TABLE['glm-5']!
+  if (matchesModelKey(norm, 'minimax')) return table['minimax-m2'] ?? DEFAULT_PRICING_TABLE['minimax-m2']!
+  if (matchesModelKey(norm, 'deepseek')) return table['deepseek-v3'] ?? DEFAULT_PRICING_TABLE['deepseek-v3']!
+  if (matchesModelKey(norm, 'mimo')) return table['mimo'] ?? DEFAULT_PRICING_TABLE['mimo']!
 
   return table.default ?? DEFAULT_PRICING_TABLE.default!
 }

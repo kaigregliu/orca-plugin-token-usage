@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { normalizePathKey } from '../paths.ts'
+import { AGENT_TO_LOCAL_PROVIDER } from '../providers.ts'
 import type {
   AggregatedBucket,
   LocalProviderId,
@@ -36,13 +37,6 @@ export interface OrcaEnrichmentData {
   sessionsById: Map<string, OrcaSessionInfo>
   sessions: OrcaSessionInfo[]
   warnings: string[]
-}
-
-const AGENT_TO_LOCAL_PROVIDER: Record<string, LocalProviderId> = {
-  antigravity: 'antigravity',
-  codex: 'codex',
-  kimi: 'kimi',
-  claude: 'claude'
 }
 
 export async function fetchOrcaEnrichment(
@@ -223,9 +217,9 @@ export function buildOrcaFallbackBuckets(options: {
     // Skip if already parsed by a dedicated local adapter
     if (options.coveredSessionIds.has(s.sessionId)) continue
 
-    // Unconditionally skip agents that have dedicated local adapters (antigravity, codex, kimi, claude)
+    // Unconditionally skip agents that have dedicated local adapters
     // so disabling a local provider in Settings/UI does not get re-injected via Orca fallback.
-    if (Object.prototype.hasOwnProperty.call(AGENT_TO_LOCAL_PROVIDER, s.agent.toLowerCase())) {
+    if (s.agent.toLowerCase() in AGENT_TO_LOCAL_PROVIDER) {
       continue
     }
 

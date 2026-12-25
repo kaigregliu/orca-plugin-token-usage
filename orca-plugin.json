@@ -3,7 +3,7 @@
   "id": "token-usage",
   "name": "Token Usage",
   "version": "0.1.3",
-  "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI, Claude Code, WSL, and peer Orca machines.",
+  "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI, Claude Code, Grok Build (Cursor), OpenCode, GLM / ZCode, Hermes Agent, MiniMax Code, MiMo Code, Gemini CLI, WSL, and peer Orca machines.",
   "author": {
     "name": "kaigregliu",
     "url": "https://github.com/kaigregliu"
@@ -97,6 +97,14 @@
         "description": "Read local Claude Code JSONL logs ($CLAUDE_CONFIG_DIR or ~/.claude/projects).",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "disabledProvidersJson",
+        "title": "Disabled Providers (JSON)",
+        "description": "JSON array of disabled provider IDs (e.g. [\"grok\",\"gemini\"]). Also configurable inside the Token Usage panel.",
+        "type": "string",
+        "default": "[]",
+        "maxLength": 2000
       },
       {
         "key": "enableWslScan",

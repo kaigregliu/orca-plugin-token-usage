@@ -46,7 +46,7 @@ export class SqliteBackendUnavailableError extends Error {
   readonly code = 'SQLITE_UNAVAILABLE'
   constructor() {
     super(
-      'Node built-in node:sqlite (Node 22.5+ / Orca Node 24 runtime) is required to read Antigravity SQLite databases.'
+      'Node built-in node:sqlite (Node 22.5+ / Orca Node 24 runtime) is required to read SQLite databases.'
     )
   }
 }

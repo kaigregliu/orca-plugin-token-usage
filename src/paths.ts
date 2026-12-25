@@ -232,7 +232,147 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(claudeProjects)
   })
 
-  // 5. Optional Windows WSL discovery (\\wsl.localhost\<distro>\home\<user>\... or \\wsl$\<distro>\...)
+  const xdgDataHome = env.XDG_DATA_HOME?.trim()
+    ? expandLeadingTilde(env.XDG_DATA_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.local', 'share')
+
+  // 5. Grok Build (Cursor): $GROK_HOME/sessions or ~/.grok/sessions
+  const grokHome = env.GROK_HOME?.trim()
+    ? expandLeadingTilde(env.GROK_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.grok')
+  const grokSessions = joinForPlatform(platform, grokHome, 'sessions')
+  pushPath({
+    provider: 'grok',
+    path: grokSessions,
+    label: env.GROK_HOME?.trim() ? 'Grok Build ($GROK_HOME)' : 'Grok Build Sessions',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(grokSessions)
+  })
+
+  // 6. OpenCode: $OPENCODE_DATA_DIR else $XDG_DATA_HOME/opencode or ~/.local/share/opencode
+  const opencodeDir = env.OPENCODE_DATA_DIR?.trim()
+    ? expandLeadingTilde(env.OPENCODE_DATA_DIR, homeDir, platform)
+    : joinForPlatform(platform, xdgDataHome, 'opencode')
+  pushPath({
+    provider: 'opencode',
+    path: opencodeDir,
+    label: env.OPENCODE_DATA_DIR?.trim() ? 'OpenCode ($OPENCODE_DATA_DIR)' : 'OpenCode Data',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(opencodeDir)
+  })
+
+  // 7. GLM / ZCode: $ZCODE_HOME/cli/db or ~/.zcode/cli/db
+  const zcodeHome = env.ZCODE_HOME?.trim()
+    ? expandLeadingTilde(env.ZCODE_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.zcode')
+  const zcodeDb = joinForPlatform(platform, zcodeHome, 'cli', 'db')
+  pushPath({
+    provider: 'zcode',
+    path: zcodeDb,
+    label: env.ZCODE_HOME?.trim() ? 'GLM / ZCode ($ZCODE_HOME)' : 'GLM / ZCode DB',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(zcodeDb)
+  })
+
+  // 8. Hermes Agent: $HERMES_HOME else Windows %LOCALAPPDATA%\hermes (+ ~/.hermes if exists) or macOS/Linux ~/.hermes
+  if (env.HERMES_HOME?.trim()) {
+    const hermesHome = expandLeadingTilde(env.HERMES_HOME, homeDir, platform)
+    pushPath({
+      provider: 'hermes',
+      path: hermesHome,
+      label: 'Hermes Agent ($HERMES_HOME)',
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: existsSync(hermesHome)
+    })
+  } else if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || joinForPlatform(platform, homeDir, 'AppData', 'Local')
+    const hermesLocal = joinForPlatform(platform, localAppData, 'hermes')
+    pushPath({
+      provider: 'hermes',
+      path: hermesLocal,
+      label: 'Hermes Agent',
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: existsSync(hermesLocal)
+    })
+    const hermesDot = joinForPlatform(platform, homeDir, '.hermes')
+    if (existsSync(hermesDot)) {
+      pushPath({
+        provider: 'hermes',
+        path: hermesDot,
+        label: 'Hermes Agent (~/.hermes)',
+        origin: 'external',
+        env: 'native',
+        custom: false,
+        exists: true
+      })
+    }
+  } else {
+    const hermesDot = joinForPlatform(platform, homeDir, '.hermes')
+    pushPath({
+      provider: 'hermes',
+      path: hermesDot,
+      label: 'Hermes Agent',
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: existsSync(hermesDot)
+    })
+  }
+
+  // 9. MiniMax Code: $MINIMAX_HOME or ~/.minimax
+  const minimaxHome = env.MINIMAX_HOME?.trim()
+    ? expandLeadingTilde(env.MINIMAX_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.minimax')
+  pushPath({
+    provider: 'minimax',
+    path: minimaxHome,
+    label: env.MINIMAX_HOME?.trim() ? 'MiniMax Code ($MINIMAX_HOME)' : 'MiniMax Code',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(minimaxHome)
+  })
+
+  // 10. MiMo Code: $MIMOCODE_DATA_DIR else $XDG_DATA_HOME/mimocode or ~/.local/share/mimocode
+  const mimocodeDir = env.MIMOCODE_DATA_DIR?.trim()
+    ? expandLeadingTilde(env.MIMOCODE_DATA_DIR, homeDir, platform)
+    : joinForPlatform(platform, xdgDataHome, 'mimocode')
+  pushPath({
+    provider: 'mimocode',
+    path: mimocodeDir,
+    label: env.MIMOCODE_DATA_DIR?.trim() ? 'MiMo Code ($MIMOCODE_DATA_DIR)' : 'MiMo Code Data',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(mimocodeDir)
+  })
+
+  // 11. Gemini CLI: $GEMINI_CLI_HOME/tmp or ~/.gemini/tmp
+  const geminiHome = env.GEMINI_CLI_HOME?.trim()
+    ? expandLeadingTilde(env.GEMINI_CLI_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.gemini')
+  const geminiTmp = joinForPlatform(platform, geminiHome, 'tmp')
+  pushPath({
+    provider: 'gemini',
+    path: geminiTmp,
+    label: env.GEMINI_CLI_HOME?.trim() ? 'Gemini CLI ($GEMINI_CLI_HOME)' : 'Gemini CLI Sessions',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(geminiTmp)
+  })
+
+  // 12. Optional Windows WSL discovery (\\wsl.localhost\<distro>\home\<user>\... or \\wsl$\<distro>\...)
   if (platform === 'win32' && enableWsl) {
     const distros = listWslDistros()
     for (const distro of distros) {
@@ -269,7 +409,14 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
           { provider: 'kimi', rel: ['.kimi', 'sessions'], label: `Kimi CLI (${distro})` },
           { provider: 'claude', rel: ['.claude', 'projects'], label: `Claude Code (${distro})` },
           { provider: 'antigravity', rel: ['.gemini', 'antigravity'], label: `Antigravity IDE (${distro})` },
-          { provider: 'antigravity', rel: ['.gemini', 'antigravity-cli'], label: `Antigravity CLI (${distro})` }
+          { provider: 'antigravity', rel: ['.gemini', 'antigravity-cli'], label: `Antigravity CLI (${distro})` },
+          { provider: 'grok', rel: ['.grok', 'sessions'], label: `Grok Build (${distro})` },
+          { provider: 'opencode', rel: ['.local', 'share', 'opencode'], label: `OpenCode (${distro})` },
+          { provider: 'zcode', rel: ['.zcode', 'cli', 'db'], label: `GLM / ZCode (${distro})` },
+          { provider: 'hermes', rel: ['.hermes'], label: `Hermes Agent (${distro})` },
+          { provider: 'minimax', rel: ['.minimax'], label: `MiniMax Code (${distro})` },
+          { provider: 'mimocode', rel: ['.local', 'share', 'mimocode'], label: `MiMo Code (${distro})` },
+          { provider: 'gemini', rel: ['.gemini', 'tmp'], label: `Gemini CLI (${distro})` }
         ]
         for (const probe of probes) {
           const target = path.win32.join(lh, ...probe.rel)

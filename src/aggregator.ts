@@ -16,6 +16,7 @@ import {
 } from './adapters/orca-fallback.ts'
 import { discoverSystemLocalPathsAsync } from './paths.ts'
 import { estimateCostUsd } from './pricing.ts'
+import { PROVIDER_LABELS, isLocalProviderEnabled } from './providers.ts'
 import type {
   AggregatedBucket,
   DailyHeatmapCell,
@@ -43,13 +44,7 @@ import type {
 export const PLUGIN_VERSION = '0.1.3'
 export const HEATMAP_DAYS = 365
 
-export const PROVIDER_LABELS: Record<ProviderId, string> = {
-  antigravity: 'Antigravity',
-  codex: 'Codex',
-  kimi: 'Kimi CLI',
-  claude: 'Claude Code',
-  orca: 'Orca Session Fallback'
-}
+export { PROVIDER_LABELS }
 
 export const ALL_LOCAL_ADAPTERS: readonly UsageAdapter[] = [
   antigravityAdapter,
@@ -75,19 +70,6 @@ export interface RunLocalScanOptions {
   adapters?: readonly UsageAdapter[]
 }
 
-function isProviderEnabled(provider: LocalProviderId, settings: PluginSettingsState): boolean {
-  switch (provider) {
-    case 'antigravity':
-      return settings.enableAntigravity
-    case 'codex':
-      return settings.enableCodex
-    case 'kimi':
-      return settings.enableKimi
-    case 'claude':
-      return settings.enableClaude
-  }
-}
-
 export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalScanOutput> {
   const {
     machineId,
@@ -102,6 +84,10 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     options.discoveredPaths ??
     (await discoverSystemLocalPathsAsync(settings.enableWslScan, settings.customPaths))
 
+  const hasActiveOpenCodeDb =
+    isLocalProviderEnabled('opencode', settings) &&
+    discovered.some((d) => d.provider === 'opencode' && d.exists)
+
   const enabledLocalProviders = new Set<LocalProviderId>()
   const sources: SourceStatus[] = []
   const nextCache: FileScanCache = {}
@@ -112,7 +98,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   // Scan local adapters concurrently
   const adapterTasks = adapters.map(async (adapter) => {
     const providerPaths = discovered.filter((d) => d.provider === adapter.provider)
-    const enabled = isProviderEnabled(adapter.provider, settings)
+    const enabled = isLocalProviderEnabled(adapter.provider, settings)
     if (!enabled) {
       return {
         enabled: false,
@@ -126,7 +112,8 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       machineId,
       platform,
       sources: providerPaths,
-      cache
+      cache,
+      hasActiveOpenCodeDb
     })
     return {
       enabled: true,

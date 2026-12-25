@@ -1,6 +1,13 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import { assertStrictJson } from '../json.ts'
+import { LOCAL_PROVIDER_IDS } from '../providers.ts'
 import * as workerMain from '../worker.ts'
+
+const ALL_NEW_PROVIDERS_DISABLED_JSON = JSON.stringify(
+  LOCAL_PROVIDER_IDS.filter(
+    (id) => id !== 'antigravity' && id !== 'codex' && id !== 'kimi' && id !== 'claude'
+  )
+)
 
 describe('Token Usage Orca Worker integration', () => {
   test('activates cleanly, serves dashboard & settings RPCs, updates status bar, and has zero host refusals', async () => {
@@ -11,6 +18,7 @@ describe('Token Usage Orca Worker integration', () => {
         enableCodex: false,
         enableKimi: false,
         enableClaude: false,
+        disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
         enableWslScan: false,
         showCostEstimates: false,
         showCostInStatusBar: false,
@@ -52,8 +60,8 @@ describe('Token Usage Orca Worker integration', () => {
         'agent.listSessions': {
           sessions: [
             {
-              sessionId: 'sess-opencode-1',
-              agent: 'opencode',
+              sessionId: 'sess-muse-1',
+              agent: 'muse',
               title: 'Refactor parser',
               workspaceId: 'ws-1',
               hostId: 'local',
@@ -111,7 +119,7 @@ describe('Token Usage Orca Worker integration', () => {
       // Export CSV & JSON
       const csv = await worker.request('usage.export', { format: 'csv', query: { range: 'today' } })
       assert.equal(csv.mimeType, 'text/csv')
-      assert.ok(csv.content.includes('opencode (Orca summary)'))
+      assert.ok(csv.content.includes('muse (Orca summary)'))
 
       // Command: copySummary
       const summaryText = await worker.command('token-usage.copySummary')
@@ -220,6 +228,7 @@ describe('Token Usage Orca Worker integration', () => {
         enableCodex: false,
         enableKimi: false,
         enableClaude: false,
+        disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
         enableWslScan: false,
         refreshIntervalSec: 300,
         customPathsJson: '[]',
@@ -235,7 +244,7 @@ describe('Token Usage Orca Worker integration', () => {
           sessions: [
             {
               sessionId: 'sess-cost-toggle-1',
-              agent: 'opencode',
+              agent: 'muse',
               title: 'Cost toggle test',
               workspaceId: null,
               hostId: 'local',
@@ -339,6 +348,7 @@ describe('Token Usage Orca Worker integration', () => {
         enableCodex: false,
         enableKimi: false,
         enableClaude: false,
+        disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
         enableWslScan: false,
         showCostEstimates: false,
         showCostInStatusBar: true,
@@ -356,7 +366,7 @@ describe('Token Usage Orca Worker integration', () => {
           sessions: [
             {
               sessionId: 'sess-master-1',
-              agent: 'opencode',
+              agent: 'muse',
               title: 'Master flag test',
               workspaceId: null,
               hostId: 'local',
