@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
+import { PROVIDER_LABELS } from '../providers.ts'
 import type {
   AggregatedBucket,
   SourcePathHealth,
@@ -13,10 +14,14 @@ import {
   type AdapterScanResult,
   type CachedFileEntry,
   type UsageAdapter,
+  asRecord,
   canonicalizeFilePath,
   fileStatFingerprint,
   inferProjectNameFromPath,
-  recordsToCompactBuckets
+  nonEmptyString,
+  parseTimestampMs,
+  recordsToCompactBuckets,
+  toNonNegInt
 } from './index.ts'
 
 function md5Hex(input: string): string {
@@ -27,6 +32,42 @@ interface KimiRootMetadata {
   workDirByHash: Map<string, string>
   defaultModel: string
   fingerprint: string
+}
+
+interface KimiSessionState {
+  id?: string
+  cwd?: string
+  model?: string
+  version?: number
+}
+
+interface KimiWireLayout {
+  isV2AgentLayout: boolean
+  sessionDir: string
+  workspaceHashDir: string
+  statePath: string
+  agentIdFromDir?: string
+}
+
+function resolveKimiWireLayout(filePath: string): KimiWireLayout {
+  const immediateDir = path.dirname(filePath)
+  const grandParentDir = path.dirname(immediateDir)
+  if (path.basename(grandParentDir).toLowerCase() === 'agents') {
+    const sessionDir = path.dirname(grandParentDir)
+    return {
+      isV2AgentLayout: true,
+      sessionDir,
+      workspaceHashDir: path.basename(path.dirname(sessionDir)),
+      statePath: path.join(sessionDir, 'state.json'),
+      agentIdFromDir: path.basename(immediateDir)
+    }
+  }
+  return {
+    isV2AgentLayout: false,
+    sessionDir: immediateDir,
+    workspaceHashDir: path.basename(grandParentDir),
+    statePath: path.join(immediateDir, 'state.json')
+  }
 }
 
 function loadKimiRootMetadata(sessionsDir: string): KimiRootMetadata {
@@ -40,17 +81,15 @@ function loadKimiRootMetadata(sessionsDir: string): KimiRootMetadata {
 
   if (fs.existsSync(kimiJsonPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(kimiJsonPath, 'utf8')) as {
-        work_dirs?: { path?: string }[]
-      }
-      if (Array.isArray(parsed.work_dirs)) {
-        for (const wd of parsed.work_dirs) {
-          if (typeof wd?.path === 'string' && wd.path.trim()) {
-            const p = wd.path.trim()
-            workDirByHash.set(md5Hex(p), p)
-            workDirByHash.set(md5Hex(p.replace(/\\/g, '/')), p)
-            workDirByHash.set(md5Hex(p.toLowerCase()), p)
-          }
+      const parsed = asRecord(JSON.parse(fs.readFileSync(kimiJsonPath, 'utf8')))
+      const workDirs = Array.isArray(parsed?.work_dirs) ? parsed.work_dirs : []
+      for (const item of workDirs) {
+        const wd = asRecord(item)
+        const p = nonEmptyString(wd?.path)
+        if (p) {
+          workDirByHash.set(md5Hex(p), p)
+          workDirByHash.set(md5Hex(p.replace(/\\/g, '/')), p)
+          workDirByHash.set(md5Hex(p.toLowerCase()), p)
         }
       }
     } catch {
@@ -76,6 +115,14 @@ function loadKimiRootMetadata(sessionsDir: string): KimiRootMetadata {
 }
 
 function walkKimiWireFiles(rootDir: string): string[] {
+  try {
+    if (fs.statSync(rootDir).isFile()) {
+      return path.basename(rootDir) === 'wire.jsonl' ? [rootDir] : []
+    }
+  } catch {
+    return []
+  }
+
   const out: string[] = []
   const stack = [rootDir]
   while (stack.length > 0) {
@@ -98,41 +145,21 @@ function walkKimiWireFiles(rootDir: string): string[] {
   return out
 }
 
-function toNonNegInt(val: unknown): number {
-  const n = typeof val === 'number' ? val : Number(val)
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
-}
-
-function parseKimiTimestampMs(raw: unknown, fallback: number): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    const asNum = Number(raw)
-    if (Number.isFinite(asNum)) {
-      return asNum < 1e12 ? Math.round(asNum * 1000) : Math.round(asNum)
+function readKimiSessionState(statePath: string): KimiSessionState {
+  if (!fs.existsSync(statePath)) return {}
+  try {
+    const st = asRecord(JSON.parse(fs.readFileSync(statePath, 'utf8')))
+    if (!st) return {}
+    const cfg = asRecord(st.config)
+    return {
+      id: nonEmptyString(st.id),
+      cwd: nonEmptyString(st.cwd),
+      model: nonEmptyString(st.model) ?? nonEmptyString(cfg?.model),
+      version: typeof st.version === 'number' && Number.isFinite(st.version) ? st.version : undefined
     }
-    const ms = Date.parse(raw)
-    if (!Number.isNaN(ms)) return ms
+  } catch {
+    return {}
   }
-  return fallback
-}
-
-function readSiblingModelHint(sessionDir: string): string | undefined {
-  const statePath = path.join(sessionDir, 'state.json')
-  if (fs.existsSync(statePath)) {
-    try {
-      const st = JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, unknown>
-      if (typeof st.model === 'string' && st.model.trim()) return st.model.trim()
-      if (st.config && typeof st.config === 'object') {
-        const cfg = st.config as Record<string, unknown>
-        if (typeof cfg.model === 'string' && cfg.model.trim()) return cfg.model.trim()
-      }
-    } catch {
-      // Ignore
-    }
-  }
-  return undefined
 }
 
 export async function parseKimiWireFile(options: {
@@ -144,16 +171,25 @@ export async function parseKimiWireFile(options: {
   workDirByHash?: Map<string, string>
   defaultModel?: string
   fallbackTimestampMs: number
-}): Promise<{ records: UsageRecord[]; sessionId: string; warnings: string[] }> {
+}): Promise<{
+  records: UsageRecord[]
+  sessionId: string
+  sessionIds: string[]
+  warnings: string[]
+}> {
   const warnings: string[] = []
-  const sessionDir = path.dirname(options.filePath)
-  const sessionId = path.basename(sessionDir)
-  const workspaceHash = path.basename(path.dirname(sessionDir))
-  const workspacePath = options.workDirByHash?.get(workspaceHash)
-  let currentModel = readSiblingModelHint(sessionDir) || options.defaultModel || 'kimi-for-coding'
+  const layout = resolveKimiWireLayout(options.filePath)
+  const state = readKimiSessionState(layout.statePath)
+
+  const baseSessionId = state.id ?? path.basename(layout.sessionDir)
+  const workspacePath = state.cwd ?? options.workDirByHash?.get(layout.workspaceHashDir)
+  let currentModel = state.model ?? options.defaultModel ?? 'kimi-for-coding'
+  let boundModel: string | undefined
 
   const dedupedByKey = new Map<string, UsageRecord>()
-  let fallbackOrdinal = 0
+  const sessionIdSet = new Set<string>()
+  let v1FallbackOrdinal = 0
+  let v2Ordinal = 0
   let malformedLines = 0
 
   const stream = fs.createReadStream(options.filePath, { encoding: 'utf8' })
@@ -163,32 +199,93 @@ export async function parseKimiWireFile(options: {
     for await (const line of rl) {
       const trimmed = line.trim()
       if (!trimmed) continue
-      let obj: Record<string, unknown>
+      let obj: Record<string, unknown> | null
       try {
-        obj = JSON.parse(trimmed) as Record<string, unknown>
+        obj = asRecord(JSON.parse(trimmed))
       } catch {
         malformedLines++
         continue
       }
+      if (!obj) continue
 
-      const msg = (obj.message && typeof obj.message === 'object'
-        ? obj.message
-        : null) as Record<string, unknown> | null
+      // Kimi Code v2: profile.bind provides fallback modelAlias for subsequent usage.record lines
+      if (obj.type === 'profile.bind') {
+        const alias = nonEmptyString(obj.model) ?? nonEmptyString(obj.modelAlias)
+        if (alias) boundModel = alias
+        continue
+      }
+
+      // Kimi Code v2: usage.record (both usageScope "turn" and "session" are additive LLM calls)
+      if (obj.type === 'usage.record') {
+        const usage = asRecord(obj.usage)
+        if (!usage) continue
+
+        const inputTokens = toNonNegInt(usage.inputOther ?? usage.input_other)
+        const cacheReadTokens = toNonNegInt(usage.inputCacheRead ?? usage.input_cache_read)
+        const cacheWriteTokens = toNonNegInt(
+          usage.inputCacheCreation ?? usage.input_cache_creation
+        )
+        const outputTokens = toNonNegInt(usage.output)
+        const reasoningTokens = toNonNegInt(usage.reasoning)
+
+        if (
+          inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
+          0
+        ) {
+          continue
+        }
+
+        const agentId = nonEmptyString(obj.agentId) ?? layout.agentIdFromDir
+        const isSubagent = Boolean(agentId && agentId !== 'main')
+        const recordSessionId = isSubagent ? `${baseSessionId}:${agentId}` : baseSessionId
+        const parentSessionId = isSubagent ? baseSessionId : undefined
+        const model = nonEmptyString(obj.model) ?? boundModel ?? currentModel
+        const timestampMs = parseTimestampMs(
+          obj.time ?? obj.timestamp,
+          options.fallbackTimestampMs
+        )
+
+        const explicitId = nonEmptyString(obj.message_id) ?? nonEmptyString(obj.id)
+        const dedupKey = `kimi:v2:${recordSessionId}:${explicitId ?? `u:${++v2Ordinal}`}`
+
+        sessionIdSet.add(recordSessionId)
+        dedupedByKey.set(dedupKey, {
+          provider: 'kimi',
+          origin: options.origin,
+          machineId: options.machineId,
+          platform: options.platform,
+          env: options.env,
+          sessionId: recordSessionId,
+          ...(parentSessionId ? { parentSessionId } : {}),
+          workspacePath,
+          projectName: inferProjectNameFromPath(workspacePath),
+          model,
+          timestampMs,
+          inputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          outputTokens,
+          reasoningTokens,
+          granularity: 'turn',
+          dedupKey
+        })
+        continue
+      }
+
+      // Legacy Kimi CLI v1: StatusUpdate inside message.payload
+      const msg = asRecord(obj.message)
       if (!msg) continue
 
-      const payload = (msg.payload && typeof msg.payload === 'object'
-        ? msg.payload
-        : null) as Record<string, unknown> | null
+      const payload = asRecord(msg.payload)
       if (!payload) continue
 
-      if (typeof payload.model === 'string' && payload.model.trim()) {
-        currentModel = payload.model.trim()
+      const payloadModel = nonEmptyString(payload.model)
+      if (payloadModel) {
+        currentModel = payloadModel
       }
 
       if (msg.type !== 'StatusUpdate') continue
-      const usage = (payload.token_usage && typeof payload.token_usage === 'object'
-        ? payload.token_usage
-        : null) as Record<string, unknown> | null
+      const usage = asRecord(payload.token_usage)
       if (!usage) continue
 
       const inputTokens = toNonNegInt(usage.input_other)
@@ -198,29 +295,24 @@ export async function parseKimiWireFile(options: {
       const reasoningTokens = toNonNegInt(usage.reasoning)
 
       if (
-        inputTokens === 0 &&
-        cacheReadTokens === 0 &&
-        cacheWriteTokens === 0 &&
-        outputTokens === 0 &&
-        reasoningTokens === 0
+        inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
+        0
       ) {
         continue
       }
 
-      const messageId =
-        typeof payload.message_id === 'string' && payload.message_id.trim()
-          ? payload.message_id.trim()
-          : `ord-${++fallbackOrdinal}`
-      const dedupKey = `kimi:${sessionId}:${messageId}`
-      const timestampMs = parseKimiTimestampMs(obj.timestamp, options.fallbackTimestampMs)
+      const messageId = nonEmptyString(payload.message_id) ?? `ord-${++v1FallbackOrdinal}`
+      const dedupKey = `kimi:${baseSessionId}:${messageId}`
+      const timestampMs = parseTimestampMs(obj.timestamp, options.fallbackTimestampMs)
 
+      sessionIdSet.add(baseSessionId)
       dedupedByKey.set(dedupKey, {
         provider: 'kimi',
         origin: options.origin,
         machineId: options.machineId,
         platform: options.platform,
         env: options.env,
-        sessionId,
+        sessionId: baseSessionId,
         workspacePath,
         projectName: inferProjectNameFromPath(workspacePath),
         model: currentModel,
@@ -241,20 +333,21 @@ export async function parseKimiWireFile(options: {
 
   if (malformedLines > 0) {
     warnings.push(
-      `Skipped ${malformedLines} malformed JSONL line(s) in Kimi session ${sessionId}`
+      `Skipped ${malformedLines} malformed JSONL line(s) in Kimi session ${baseSessionId}`
     )
   }
 
   return {
     records: [...dedupedByKey.values()],
-    sessionId,
+    sessionId: baseSessionId,
+    sessionIds: [...sessionIdSet],
     warnings
   }
 }
 
 export const kimiAdapter: UsageAdapter = {
   provider: 'kimi',
-  label: 'Kimi CLI',
+  label: PROVIDER_LABELS.kimi,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
     const allRecords: UsageRecord[] = []
@@ -317,7 +410,8 @@ export const kimiAdapter: UsageAdapter = {
         continue
       }
 
-      const stateFp = fileStatFingerprint(path.join(path.dirname(filePath), 'state.json'))
+      const layout = resolveKimiWireLayout(filePath)
+      const stateFp = fileStatFingerprint(layout.statePath)
       const auxFingerprint = `${rootMeta.fingerprint}|${stateFp}`
 
       const cacheKey = `kimi::${canon}`
@@ -351,7 +445,7 @@ export const kimiAdapter: UsageAdapter = {
           fallbackTimestampMs: stat.mtimeMs
         })
         allRecords.push(...parsed.records)
-        if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
+        for (const sid of parsed.sessionIds) seenSessionIds.add(sid)
         for (const w of parsed.warnings) {
           if (!warnings.includes(w)) warnings.push(w)
         }
@@ -359,7 +453,7 @@ export const kimiAdapter: UsageAdapter = {
           mtimeMs: stat.mtimeMs,
           size: stat.size,
           auxFingerprint,
-          sessionCount: parsed.records.length > 0 ? 1 : 0,
+          sessionCount: parsed.sessionIds.length,
           buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
           warnings: parsed.warnings
         }

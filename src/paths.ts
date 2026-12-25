@@ -65,6 +65,33 @@ function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string 
   return platform === 'win32' ? path.win32.join(...parts) : path.posix.join(...parts)
 }
 
+function editorGlobalStorageRoot(
+  platform: NodeJS.Platform,
+  homeDir: string,
+  env: Record<string, string | undefined>,
+  editor: string
+): string {
+  if (platform === 'win32') {
+    const appData = env.APPDATA || joinForPlatform(platform, homeDir, 'AppData', 'Roaming')
+    return joinForPlatform(platform, appData, editor, 'User', 'globalStorage')
+  }
+  if (platform === 'darwin') {
+    return joinForPlatform(
+      platform,
+      homeDir,
+      'Library',
+      'Application Support',
+      editor,
+      'User',
+      'globalStorage'
+    )
+  }
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim()
+    ? expandLeadingTilde(env.XDG_CONFIG_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.config')
+  return joinForPlatform(platform, xdgConfig, editor, 'User', 'globalStorage')
+}
+
 export function expandLeadingTilde(
   rawPath: string,
   homeDir: string,
@@ -205,7 +232,7 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(codexSessions)
   })
 
-  // 3. Kimi CLI: ~/.kimi/sessions
+  // 3. Kimi CLI / Code: ~/.kimi/sessions and ~/.kimi-code/sessions (v2)
   const kimiSessions = joinForPlatform(platform, homeDir, '.kimi', 'sessions')
   pushPath({
     provider: 'kimi',
@@ -216,6 +243,18 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     custom: false,
     exists: existsSync(kimiSessions)
   })
+  const kimiCodeSessions = joinForPlatform(platform, homeDir, '.kimi-code', 'sessions')
+  if (existsSync(kimiCodeSessions)) {
+    pushPath({
+      provider: 'kimi',
+      path: kimiCodeSessions,
+      label: 'Kimi Code Sessions',
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: true
+    })
+  }
 
   // 4. Claude Code: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects (supports leading ~)
   const claudeHome = env.CLAUDE_CONFIG_DIR?.trim()
@@ -372,6 +411,131 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(geminiTmp)
   })
 
+  // 12. DeepSeek Harness (dsh): $DSH_HOME or ~/.dsh
+  const dshHome = env.DSH_HOME?.trim()
+    ? expandLeadingTilde(env.DSH_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.dsh')
+  pushPath({
+    provider: 'dsh',
+    path: dshHome,
+    label: env.DSH_HOME?.trim() ? 'DeepSeek Harness ($DSH_HOME)' : 'DeepSeek Harness',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(dshHome)
+  })
+
+  // 13. Cline / Roo Code / Kilo Code (VS Code primary + secondary editor globalStorage)
+  const secondaryEditors = [
+    'Code - Insiders',
+    'Cursor',
+    'Windsurf',
+    'Antigravity',
+    'VSCodium'
+  ] as const
+  const clineFamilySpecs: readonly {
+    provider: 'cline' | 'roocode' | 'kilocode'
+    name: string
+    primaryExtId: string
+    secondaryExtIds: readonly string[]
+  }[] = [
+    {
+      provider: 'cline',
+      name: 'Cline',
+      primaryExtId: 'saoudrizwan.claude-dev',
+      secondaryExtIds: ['cline.cline']
+    },
+    {
+      provider: 'roocode',
+      name: 'Roo Code',
+      primaryExtId: 'rooveterinaryinc.roo-cline',
+      secondaryExtIds: []
+    },
+    {
+      provider: 'kilocode',
+      name: 'Kilo Code',
+      primaryExtId: 'kilocode.kilo-code',
+      secondaryExtIds: []
+    }
+  ]
+
+  const primaryGlobalStorage = editorGlobalStorageRoot(platform, homeDir, env, 'Code')
+  for (const spec of clineFamilySpecs) {
+    const primaryExtPath = joinForPlatform(platform, primaryGlobalStorage, spec.primaryExtId)
+    pushPath({
+      provider: spec.provider,
+      path: primaryExtPath,
+      label: `${spec.name} (VS Code)`,
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: existsSync(primaryExtPath)
+    })
+
+    for (const secExtId of spec.secondaryExtIds) {
+      const altPath = joinForPlatform(platform, primaryGlobalStorage, secExtId)
+      if (existsSync(altPath)) {
+        pushPath({
+          provider: spec.provider,
+          path: altPath,
+          label: `${spec.name} (VS Code · ${secExtId})`,
+          origin: 'external',
+          env: 'native',
+          custom: false,
+          exists: true
+        })
+      }
+    }
+
+    const allExtIds = [spec.primaryExtId, ...spec.secondaryExtIds]
+    for (const editor of secondaryEditors) {
+      const editorStorage = editorGlobalStorageRoot(platform, homeDir, env, editor)
+      for (const extId of allExtIds) {
+        const extPath = joinForPlatform(platform, editorStorage, extId)
+        if (existsSync(extPath)) {
+          pushPath({
+            provider: spec.provider,
+            path: extPath,
+            label: `${spec.name} (${editor})`,
+            origin: 'external',
+            env: 'native',
+            custom: false,
+            exists: true
+          })
+        }
+      }
+    }
+  }
+
+  // 14. Pi / Oh-My-Pi: $PI_CODING_AGENT_SESSION_DIR else ~/.pi/agent/sessions (+ ~/.omp/agent/sessions if exists)
+  const piSessions = env.PI_CODING_AGENT_SESSION_DIR?.trim()
+    ? expandLeadingTilde(env.PI_CODING_AGENT_SESSION_DIR, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.pi', 'agent', 'sessions')
+  pushPath({
+    provider: 'pi',
+    path: piSessions,
+    label: env.PI_CODING_AGENT_SESSION_DIR?.trim()
+      ? 'Pi ($PI_CODING_AGENT_SESSION_DIR)'
+      : 'Pi Sessions',
+    origin: 'external',
+    env: 'native',
+    custom: false,
+    exists: existsSync(piSessions)
+  })
+
+  const ompSessions = joinForPlatform(platform, homeDir, '.omp', 'agent', 'sessions')
+  if (existsSync(ompSessions)) {
+    pushPath({
+      provider: 'pi',
+      path: ompSessions,
+      label: 'Oh-My-Pi Sessions',
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: true
+    })
+  }
+
   // 12. Optional Windows WSL discovery (\\wsl.localhost\<distro>\home\<user>\... or \\wsl$\<distro>\...)
   if (platform === 'win32' && enableWsl) {
     const distros = listWslDistros()
@@ -407,6 +571,7 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
         const probes: { provider: LocalProviderId; rel: string[]; label: string }[] = [
           { provider: 'codex', rel: ['.codex', 'sessions'], label: `Codex (${distro})` },
           { provider: 'kimi', rel: ['.kimi', 'sessions'], label: `Kimi CLI (${distro})` },
+          { provider: 'kimi', rel: ['.kimi-code', 'sessions'], label: `Kimi Code (${distro})` },
           { provider: 'claude', rel: ['.claude', 'projects'], label: `Claude Code (${distro})` },
           { provider: 'antigravity', rel: ['.gemini', 'antigravity'], label: `Antigravity IDE (${distro})` },
           { provider: 'antigravity', rel: ['.gemini', 'antigravity-cli'], label: `Antigravity CLI (${distro})` },
@@ -416,7 +581,50 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
           { provider: 'hermes', rel: ['.hermes'], label: `Hermes Agent (${distro})` },
           { provider: 'minimax', rel: ['.minimax'], label: `MiniMax Code (${distro})` },
           { provider: 'mimocode', rel: ['.local', 'share', 'mimocode'], label: `MiMo Code (${distro})` },
-          { provider: 'gemini', rel: ['.gemini', 'tmp'], label: `Gemini CLI (${distro})` }
+          { provider: 'gemini', rel: ['.gemini', 'tmp'], label: `Gemini CLI (${distro})` },
+          { provider: 'dsh', rel: ['.dsh'], label: `DeepSeek Harness (${distro})` },
+          {
+            provider: 'cline',
+            rel: ['.vscode-server', 'data', 'User', 'globalStorage', 'saoudrizwan.claude-dev'],
+            label: `Cline VS Code Server (${distro})`
+          },
+          {
+            provider: 'cline',
+            rel: ['.vscode-server', 'data', 'User', 'globalStorage', 'cline.cline'],
+            label: `Cline VS Code Server (${distro})`
+          },
+          {
+            provider: 'cline',
+            rel: ['.config', 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev'],
+            label: `Cline (${distro})`
+          },
+          {
+            provider: 'cline',
+            rel: ['.config', 'Code', 'User', 'globalStorage', 'cline.cline'],
+            label: `Cline (${distro})`
+          },
+          {
+            provider: 'roocode',
+            rel: ['.vscode-server', 'data', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline'],
+            label: `Roo Code VS Code Server (${distro})`
+          },
+          {
+            provider: 'roocode',
+            rel: ['.config', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline'],
+            label: `Roo Code (${distro})`
+          },
+          {
+            provider: 'kilocode',
+            rel: ['.vscode-server', 'data', 'User', 'globalStorage', 'kilocode.kilo-code'],
+            label: `Kilo Code VS Code Server (${distro})`
+          },
+          {
+            provider: 'kilocode',
+            rel: ['.config', 'Code', 'User', 'globalStorage', 'kilocode.kilo-code'],
+            label: `Kilo Code (${distro})`
+          },
+          { provider: 'pi', rel: ['.pi', 'agent', 'sessions'], label: `Pi (${distro})` },
+          { provider: 'pi', rel: ['.omp', 'agent', 'sessions'], label: `Oh-My-Pi (${distro})` }
         ]
         for (const probe of probes) {
           const target = path.win32.join(lh, ...probe.rel)

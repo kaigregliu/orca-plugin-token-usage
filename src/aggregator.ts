@@ -7,13 +7,16 @@ import {
 } from './adapters/index.ts'
 import { antigravityAdapter } from './adapters/antigravity.ts'
 import { claudeAdapter } from './adapters/claude.ts'
+import { clineAdapter, kilocodeAdapter, roocodeAdapter } from './adapters/cline-family.ts'
 import { codexAdapter } from './adapters/codex.ts'
+import { dshAdapter } from './adapters/dsh.ts'
 import { geminiCliAdapter } from './adapters/gemini-cli.ts'
 import { grokAdapter } from './adapters/grok.ts'
 import { hermesAdapter } from './adapters/hermes.ts'
 import { kimiAdapter } from './adapters/kimi.ts'
 import { minimaxAdapter } from './adapters/minimax.ts'
 import { mimocodeAdapter, opencodeAdapter } from './adapters/opencode-sqlite.ts'
+import { piAdapter } from './adapters/pi.ts'
 import { zcodeAdapter } from './adapters/zcode.ts'
 import {
   type OrcaEnrichmentData,
@@ -64,7 +67,12 @@ export const ALL_LOCAL_ADAPTERS: readonly UsageAdapter[] = [
   hermesAdapter,
   minimaxAdapter,
   mimocodeAdapter,
-  geminiCliAdapter
+  geminiCliAdapter,
+  dshAdapter,
+  clineAdapter,
+  roocodeAdapter,
+  kilocodeAdapter,
+  piAdapter
 ]
 
 export interface LocalScanOutput {

@@ -88,7 +88,9 @@ describe('Strict JSON IPC and storage guarantees', () => {
       'HERMES_HOME',
       'MINIMAX_HOME',
       'MIMOCODE_DATA_DIR',
-      'GEMINI_CLI_HOME'
+      'GEMINI_CLI_HOME',
+      'DSH_HOME',
+      'PI_CODING_AGENT_SESSION_DIR'
     ] as const
     const prevEnv: Record<string, string | undefined> = {}
     for (const k of envKeys) prevEnv[k] = process.env[k]
@@ -110,6 +112,8 @@ describe('Strict JSON IPC and storage guarantees', () => {
     delete process.env.MINIMAX_HOME
     delete process.env.MIMOCODE_DATA_DIR
     delete process.env.GEMINI_CLI_HOME
+    delete process.env.DSH_HOME
+    delete process.env.PI_CODING_AGENT_SESSION_DIR
 
     try {
       // Seed real-shape fixtures for all 4 local providers (intentionally omitting optional branch/workspace fields)

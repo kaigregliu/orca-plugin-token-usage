@@ -123,8 +123,36 @@ export const DEFAULT_PRICING_TABLE: PricingTable = {
     outputPer1M: 4.0,
     reasoningPer1M: 4.0
   },
-  // Kimi CLI models
+  // Kimi CLI / Code models
   'kimi-for-coding': {
+    inputPer1M: 0.6,
+    cacheReadPer1M: 0.15,
+    cacheWritePer1M: 0.6,
+    outputPer1M: 2.5,
+    reasoningPer1M: 2.5
+  },
+  'kimi-k3': {
+    inputPer1M: 0.6,
+    cacheReadPer1M: 0.15,
+    cacheWritePer1M: 0.6,
+    outputPer1M: 2.5,
+    reasoningPer1M: 2.5
+  },
+  'k3.2': {
+    inputPer1M: 0.6,
+    cacheReadPer1M: 0.15,
+    cacheWritePer1M: 0.6,
+    outputPer1M: 2.5,
+    reasoningPer1M: 2.5
+  },
+  'k3.1': {
+    inputPer1M: 0.6,
+    cacheReadPer1M: 0.15,
+    cacheWritePer1M: 0.6,
+    outputPer1M: 2.5,
+    reasoningPer1M: 2.5
+  },
+  'kimi-k2.5': {
     inputPer1M: 0.6,
     cacheReadPer1M: 0.15,
     cacheWritePer1M: 0.6,
@@ -325,21 +353,24 @@ export function resolveModelPricing(model: string, table: PricingTable): ModelPr
   }
   if (bestPricing) return bestPricing
 
-  // 3. Family heuristics (token-boundary aware)
+  // 3. Family heuristics (token-boundary aware; check vendor/family prefixes before generic tier names like "flash")
   if (matchesModelKey(norm, 'opus')) return table['claude-opus-4'] ?? DEFAULT_PRICING_TABLE['claude-opus-4']!
   if (matchesModelKey(norm, 'sonnet')) return table['claude-sonnet-4'] ?? DEFAULT_PRICING_TABLE['claude-sonnet-4']!
   if (matchesModelKey(norm, 'haiku')) return table['claude-haiku-4'] ?? DEFAULT_PRICING_TABLE['claude-haiku-4']!
-  if (matchesModelKey(norm, 'flash')) return table['gemini-3.8-flash'] ?? DEFAULT_PRICING_TABLE['gemini-3.8-flash']!
-  if (matchesModelKey(norm, 'gemini')) return table['gemini-4-neon'] ?? DEFAULT_PRICING_TABLE['gemini-4-neon']!
-  if (matchesModelKey(norm, 'codex') || matchesModelKey(norm, 'gpt')) {
-    return table['gpt-5'] ?? DEFAULT_PRICING_TABLE['gpt-5']!
+  if (matchesModelKey(norm, 'kimi') || matchesModelKey(norm, 'k3')) {
+    return table['kimi-k3'] ?? table['kimi-for-coding'] ?? DEFAULT_PRICING_TABLE['kimi-k3']!
   }
-  if (matchesModelKey(norm, 'kimi')) return table['kimi-for-coding'] ?? DEFAULT_PRICING_TABLE['kimi-for-coding']!
   if (matchesModelKey(norm, 'grok')) return table['grok-4'] ?? DEFAULT_PRICING_TABLE['grok-4']!
   if (matchesModelKey(norm, 'glm')) return table['glm-5'] ?? DEFAULT_PRICING_TABLE['glm-5']!
   if (matchesModelKey(norm, 'minimax')) return table['minimax-m2'] ?? DEFAULT_PRICING_TABLE['minimax-m2']!
   if (matchesModelKey(norm, 'deepseek')) return table['deepseek-v3'] ?? DEFAULT_PRICING_TABLE['deepseek-v3']!
   if (matchesModelKey(norm, 'mimo')) return table['mimo'] ?? DEFAULT_PRICING_TABLE['mimo']!
+  if (matchesModelKey(norm, 'qwen')) return table['qwen'] ?? DEFAULT_PRICING_TABLE['qwen']!
+  if (matchesModelKey(norm, 'flash')) return table['gemini-3.8-flash'] ?? DEFAULT_PRICING_TABLE['gemini-3.8-flash']!
+  if (matchesModelKey(norm, 'gemini')) return table['gemini-4-neon'] ?? DEFAULT_PRICING_TABLE['gemini-4-neon']!
+  if (matchesModelKey(norm, 'codex') || matchesModelKey(norm, 'gpt')) {
+    return table['gpt-5'] ?? DEFAULT_PRICING_TABLE['gpt-5']!
+  }
 
   return table.default ?? DEFAULT_PRICING_TABLE.default!
 }

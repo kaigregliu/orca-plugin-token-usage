@@ -11,7 +11,12 @@ export const LOCAL_PROVIDER_IDS = [
   'hermes',
   'minimax',
   'mimocode',
-  'gemini'
+  'gemini',
+  'dsh',
+  'cline',
+  'roocode',
+  'kilocode',
+  'pi'
 ] as const
 
 export const PROVIDER_IDS = [...LOCAL_PROVIDER_IDS, 'orca'] as const
@@ -50,9 +55,9 @@ export const LOCAL_PROVIDER_SPECS = {
   },
   kimi: {
     id: 'kimi',
-    label: 'Kimi CLI',
+    label: 'Kimi CLI / Code',
     legacySettingKey: 'enableKimi',
-    orcaAgentAliases: ['kimi'],
+    orcaAgentAliases: ['kimi', 'kimi-cli', 'kimi-code'],
     defaultEnabled: true
   },
   claude: {
@@ -103,6 +108,36 @@ export const LOCAL_PROVIDER_SPECS = {
     label: 'Gemini CLI',
     orcaAgentAliases: ['gemini', 'gemini-cli'],
     defaultEnabled: true
+  },
+  dsh: {
+    id: 'dsh',
+    label: 'DeepSeek Harness',
+    orcaAgentAliases: ['dsh', 'deepseek', 'deepseek-harness'],
+    defaultEnabled: true
+  },
+  cline: {
+    id: 'cline',
+    label: 'Cline',
+    orcaAgentAliases: ['cline'],
+    defaultEnabled: true
+  },
+  roocode: {
+    id: 'roocode',
+    label: 'Roo Code',
+    orcaAgentAliases: ['roocode', 'roo-code', 'roo'],
+    defaultEnabled: true
+  },
+  kilocode: {
+    id: 'kilocode',
+    label: 'Kilo Code',
+    orcaAgentAliases: ['kilocode', 'kilo-code', 'kilo'],
+    defaultEnabled: true
+  },
+  pi: {
+    id: 'pi',
+    label: 'Pi / OMP',
+    orcaAgentAliases: ['pi', 'omp', 'oh-my-pi'],
+    defaultEnabled: true
   }
 } as const satisfies Record<LocalProviderId, LocalProviderSpec>
 
@@ -132,6 +167,11 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
   minimax: LOCAL_PROVIDER_SPECS.minimax.label,
   mimocode: LOCAL_PROVIDER_SPECS.mimocode.label,
   gemini: LOCAL_PROVIDER_SPECS.gemini.label,
+  dsh: LOCAL_PROVIDER_SPECS.dsh.label,
+  cline: LOCAL_PROVIDER_SPECS.cline.label,
+  roocode: LOCAL_PROVIDER_SPECS.roocode.label,
+  kilocode: LOCAL_PROVIDER_SPECS.kilocode.label,
+  pi: LOCAL_PROVIDER_SPECS.pi.label,
   orca: 'Orca Session Fallback'
 }
 
