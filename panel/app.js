@@ -73,6 +73,10 @@ function setLoading(loading) {
 
 async function fetchDashboard(forceRefresh = false, forceFull = false, isBackgroundUpdate = false) {
   setLoading(true)
+  if (!state.snapshot) {
+    $('lastScanLabel').textContent = 'Scanning…'
+    $('loadErrorBanner').classList.add('hidden')
+  }
   try {
     const snap = forceRefresh
       ? await orca.plugin.request('usage.refresh', {
@@ -81,9 +85,18 @@ async function fetchDashboard(forceRefresh = false, forceFull = false, isBackgro
         })
       : await orca.plugin.request('usage.getDashboard', state.query)
     state.snapshot = snap
+    $('loadErrorBanner').classList.add('hidden')
+    switchTab(state.tab)
     renderAll({ preserveInputs: isBackgroundUpdate })
   } catch (err) {
-    showToast(`Failed to load usage: ${err?.message || err}`, true)
+    const msg = err?.message || String(err || 'Unknown error')
+    showToast(`Failed to load usage: ${msg}`, true)
+    if (!state.snapshot) {
+      $('lastScanLabel').textContent = 'Load failed'
+      $('loadErrorMessage').textContent = msg
+      $('loadErrorBanner').classList.remove('hidden')
+      $('viewOverview').classList.add('hidden')
+    }
   } finally {
     setLoading(false)
   }
@@ -703,6 +716,7 @@ function wireEvents() {
   $('tabSources').addEventListener('click', () => switchTab('sources'))
 
   $('btnRefresh').addEventListener('click', () => fetchDashboard(true, false))
+  $('btnRetryLoad').addEventListener('click', () => fetchDashboard(true, false))
   $('btnForceRescan').addEventListener('click', () => fetchDashboard(true, true))
   $('btnExportCsv').addEventListener('click', () => handleExport('csv'))
   $('btnExportJson').addEventListener('click', () => handleExport('json'))

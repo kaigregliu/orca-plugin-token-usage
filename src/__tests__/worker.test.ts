@@ -1,4 +1,5 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
+import { assertStrictJson } from '../json.ts'
 import * as workerMain from '../worker.ts'
 
 describe('Token Usage Orca Worker integration', () => {
@@ -72,6 +73,7 @@ describe('Token Usage Orca Worker integration', () => {
     try {
       const snap = await worker.request('usage.getDashboard', { range: 'today' })
       assert.deepEqual(worker.refusals, [])
+      assertStrictJson(snap, 'worker.test.getDashboard')
       assert.equal(snap.localMachine.alias, 'Test Rig')
       assert.equal(snap.kpis.totalTokens, 25000)
       assert.equal(snap.projects[0]?.projectName, 'token-usage-repo')

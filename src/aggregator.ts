@@ -665,7 +665,7 @@ export function buildDashboardSnapshot(options: {
   const projects: ProjectBreakdownRow[] = [...projectMap.values()]
     .map((p) => ({
       projectName: p.projectName,
-      workspacePath: p.workspacePath,
+      ...(p.workspacePath ? { workspacePath: p.workspacePath } : {}),
       branches: [...p.branches].slice(0, 4),
       origins: [...p.origins],
       providers: [...p.providers],

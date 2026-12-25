@@ -366,6 +366,16 @@ code,
   border-color: var(--orca-destructive, #ef4444);
 }
 
+.load-error {
+  border-color: color-mix(in srgb, var(--orca-destructive, #ef4444) 60%, var(--orca-border, #27272a));
+  background: color-mix(in srgb, var(--orca-destructive, #ef4444) 10%, var(--orca-card, #181a20));
+}
+
+.load-error #loadErrorMessage {
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));

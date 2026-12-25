@@ -196,12 +196,13 @@ export function enrichBucketsWithOrca(
       if (!branch && wsByPath.branch) branch = wsByPath.branch
     }
 
+    const { branch: _prevBranch, workspacePath: _prevWs, ...rest } = b
     return {
-      ...b,
+      ...rest,
       origin,
       projectName,
-      branch,
-      workspacePath
+      ...(branch ? { branch } : {}),
+      ...(workspacePath ? { workspacePath } : {})
     }
   })
 }

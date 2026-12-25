@@ -13,6 +13,7 @@ import {
   formatTokensCompact,
   runLocalScan
 } from './aggregator.ts'
+import { toStrictJson } from './json.ts'
 import {
   type CachedPeerSnapshot,
   type PeerStorageAdapter,
@@ -54,7 +55,7 @@ const SECRET_KEYS = {
 } as const
 
 const STATUS_BAR_ID = 'token-usage-today'
-const MAX_CACHE_CHUNK_BYTES = 200_000
+const MAX_CACHE_CHUNK_BYTES = 120_000
 
 interface WorkerRuntime {
   orca: OrcaWorkerApi
@@ -109,11 +110,12 @@ function validateCustomPath(item: unknown): CustomSourcePath | null {
     return null
   }
   if (typeof o.path !== 'string' || !o.path.trim()) return null
+  const label = typeof o.label === 'string' && o.label.trim() ? o.label.trim() : undefined
   return {
     id: typeof o.id === 'string' && o.id.trim() ? o.id.trim() : crypto.randomUUID(),
     provider,
     path: o.path.trim(),
-    label: typeof o.label === 'string' ? o.label.trim() : undefined,
+    ...(label ? { label } : {}),
     enabled: o.enabled !== false
   }
 }
@@ -238,13 +240,14 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
     let currentBytes = 2
 
     for (const [k, v] of entries) {
-      const entrySize = Buffer.byteLength(JSON.stringify({ [k]: v }), 'utf8')
+      const strictEntry = toStrictJson(v)
+      const entrySize = Buffer.byteLength(JSON.stringify({ [k]: strictEntry }), 'utf8')
       if (currentBytes + entrySize > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
         chunks.push(current)
         current = {}
         currentBytes = 2
       }
-      current[k] = v
+      current[k] = strictEntry as unknown as FileScanCache[string]
       currentBytes += entrySize
     }
     if (Object.keys(current).length > 0) {
@@ -261,14 +264,17 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
       chunks.map((chunk, i) =>
         orca.storage.set(
           `${STORAGE_KEYS.fileCacheChunkPrefix}${nextGen}:${i}`,
-          chunk as unknown as JsonValue
+          toStrictJson(chunk)
         )
       )
     )
-    await orca.storage.set(STORAGE_KEYS.fileCacheMeta, {
-      gen: nextGen,
-      chunks: chunks.length
-    })
+    await orca.storage.set(
+      STORAGE_KEYS.fileCacheMeta,
+      toStrictJson({
+        gen: nextGen,
+        chunks: chunks.length
+      })
+    )
 
     if (prevMeta) {
       await Promise.all(
@@ -342,13 +348,14 @@ export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | '
         let currentBytes = 2
 
         for (const bucket of snapshot.buckets) {
-          const bSize = Buffer.byteLength(JSON.stringify(bucket), 'utf8') + 1
+          const strictBucket = toStrictJson(bucket) as unknown as AggregatedBucket
+          const bSize = Buffer.byteLength(JSON.stringify(strictBucket), 'utf8') + 1
           if (currentBytes + bSize > MAX_CACHE_CHUNK_BYTES && current.length > 0) {
             chunks.push(current)
             current = []
             currentBytes = 2
           }
-          current.push(bucket)
+          current.push(strictBucket)
           currentBytes += bSize
         }
         if (current.length > 0) {
@@ -365,18 +372,21 @@ export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | '
           chunks.map((chunk, i) =>
             orca.storage.set(
               `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:${nextGen}:${i}`,
-              chunk as unknown as JsonValue
+              toStrictJson(chunk)
             )
           )
         )
-        await orca.storage.set(`${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`, {
-          gen: nextGen,
-          chunks: chunks.length,
-          machineId: snapshot.machineId,
-          alias: snapshot.alias,
-          platform: snapshot.platform,
-          lastSyncedAt: snapshot.lastSyncedAt
-        })
+        await orca.storage.set(
+          `${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`,
+          toStrictJson({
+            gen: nextGen,
+            chunks: chunks.length,
+            machineId: snapshot.machineId,
+            alias: snapshot.alias,
+            platform: snapshot.platform,
+            lastSyncedAt: snapshot.lastSyncedAt
+          })
+        )
 
         if (prevMeta) {
           await Promise.all(
@@ -600,11 +610,14 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
 
     if (rt.disposed || runGeneration !== rt.scanGeneration) return
     const { todayTokens, todayCostUsd } = await updateStatusBar(rt)
-    rt.orca.panels.post('usage.updated', {
-      lastScanAt: rt.lastScanAt ?? Date.now(),
-      todayTokens,
-      todayCostUsd
-    })
+    rt.orca.panels.post(
+      'usage.updated',
+      toStrictJson({
+        lastScanAt: rt.lastScanAt ?? Date.now(),
+        todayTokens,
+        todayCostUsd
+      }) as { lastScanAt: number; todayTokens: number; todayCostUsd: number }
+    )
   } catch (err) {
     rt.orca.log(
       `[refresh] Scan failed: ${err instanceof Error ? err.message : String(err)}`
@@ -685,20 +698,29 @@ function resetPeriodicTimer(rt: WorkerRuntime): void {
 function registerHandlers(rt: WorkerRuntime): void {
   const { orca } = rt
 
+  const handleStrict: typeof orca.panels.handle = ((
+    name: string,
+    handler: (input: unknown, ctx: unknown) => unknown
+  ) =>
+    orca.panels.handle(name as never, (async (input: unknown, ctx: unknown) => {
+      const output = await handler(input, ctx)
+      return toStrictJson(output)
+    }) as never)) as typeof orca.panels.handle
+
   rt.disposables.push(
-    orca.panels.handle('usage.getDashboard', async (input) => {
+    handleStrict('usage.getDashboard', async (input) => {
       if (rt.lastScanAt === null) {
         await performRefresh(rt, false)
       }
       return makeSnapshot(rt, input)
     }),
 
-    orca.panels.handle('usage.refresh', async (input) => {
+    handleStrict('usage.refresh', async (input) => {
       await performRefresh(rt, Boolean(input?.forceFull))
       return makeSnapshot(rt, input?.query)
     }),
 
-    orca.panels.handle('usage.export', async (input) => {
+    handleStrict('usage.export', async (input) => {
       if (rt.lastScanAt === null) {
         await performRefresh(rt, false)
       }
@@ -706,7 +728,7 @@ function registerHandlers(rt: WorkerRuntime): void {
       return buildExportData(snap, input.format)
     }),
 
-    orca.panels.handle('sources.setEnabled', async ({ provider, enabled }) => {
+    handleStrict('sources.setEnabled', async ({ provider, enabled }) => {
       const settingKeyMap: Record<LocalProviderId, string> = {
         antigravity: 'enableAntigravity',
         codex: 'enableCodex',
@@ -720,7 +742,7 @@ function registerHandlers(rt: WorkerRuntime): void {
       return { ok: true as const }
     }),
 
-    orca.panels.handle('sources.setWslEnabled', async ({ enabled }) => {
+    handleStrict('sources.setWslEnabled', async ({ enabled }) => {
       await writeOwnSettings(rt, async () => {
         await orca.settings.set('enableWslScan', Boolean(enabled))
       })
@@ -728,32 +750,32 @@ function registerHandlers(rt: WorkerRuntime): void {
       return { ok: true as const }
     }),
 
-    orca.panels.handle('sources.saveCustomPaths', async ({ customPaths }) => {
+    handleStrict('sources.saveCustomPaths', async ({ customPaths }) => {
       const sanitized = (Array.isArray(customPaths) ? customPaths : [])
         .map(validateCustomPath)
         .filter((x): x is CustomSourcePath => x !== null)
       await writeOwnSettings(rt, async () => {
-        await orca.settings.set('customPathsJson', JSON.stringify(sanitized))
+        await orca.settings.set('customPathsJson', JSON.stringify(toStrictJson(sanitized)))
       })
       await performRefresh(rt, false)
       return { ok: true as const }
     }),
 
-    orca.panels.handle('pricing.save', async ({ pricing }) => {
+    handleStrict('pricing.save', async ({ pricing }) => {
       rt.pricing = sanitizePricingTable(pricing)
-      await orca.storage.set(STORAGE_KEYS.pricing, rt.pricing as unknown as JsonValue)
+      await orca.storage.set(STORAGE_KEYS.pricing, toStrictJson(rt.pricing))
       await updateStatusBar(rt)
       return { ok: true as const, pricing: rt.pricing }
     }),
 
-    orca.panels.handle('pricing.reset', async () => {
+    handleStrict('pricing.reset', async () => {
       rt.pricing = cloneDefaultPricing()
-      await orca.storage.set(STORAGE_KEYS.pricing, rt.pricing as unknown as JsonValue)
+      await orca.storage.set(STORAGE_KEYS.pricing, toStrictJson(rt.pricing))
       await updateStatusBar(rt)
       return { ok: true as const, pricing: rt.pricing }
     }),
 
-    orca.panels.handle('peer.updateServer', async (input) => {
+    handleStrict('peer.updateServer', async (input) => {
       await writeOwnSettings(rt, async () => {
         if (typeof input.machineAlias === 'string') {
           await orca.settings.set('machineAlias', input.machineAlias.trim().slice(0, 64))
@@ -773,7 +795,7 @@ function registerHandlers(rt: WorkerRuntime): void {
       return { ok: true as const, status: rt.peerServer.getStatus() }
     }),
 
-    orca.panels.handle('peer.setToken', async ({ token }) => {
+    handleStrict('peer.setToken', async ({ token }) => {
       const cleaned = typeof token === 'string' ? token.trim() : ''
       if (cleaned) {
         await orca.secrets.set(SECRET_KEYS.peerAuthToken, cleaned)
@@ -785,25 +807,25 @@ function registerHandlers(rt: WorkerRuntime): void {
       return { ok: true as const, hasToken: status.hasToken, status }
     }),
 
-    orca.panels.handle('peer.generateToken', async () => {
+    handleStrict('peer.generateToken', async () => {
       const token = crypto.randomBytes(24).toString('base64url')
       await orca.secrets.set(SECRET_KEYS.peerAuthToken, token)
       await syncPeerServer(rt)
       return { ok: true as const, token, status: rt.peerServer.getStatus() }
     }),
 
-    orca.panels.handle('peer.saveRemotes', async ({ peers }) => {
+    handleStrict('peer.saveRemotes', async ({ peers }) => {
       const sanitized = (Array.isArray(peers) ? peers : [])
         .map(validateRemotePeer)
         .filter((x): x is RemotePeerConfig => x !== null)
       await writeOwnSettings(rt, async () => {
-        await orca.settings.set('remotePeersJson', JSON.stringify(sanitized))
+        await orca.settings.set('remotePeersJson', JSON.stringify(toStrictJson(sanitized)))
       })
       await performRefresh(rt, false)
       return { ok: true as const, peers: rt.peerStatuses }
     }),
 
-    orca.panels.handle('peer.testConnection', async ({ baseUrl }) => {
+    handleStrict('peer.testConnection', async ({ baseUrl }) => {
       let token: string | null = null
       try {
         token = await orca.secrets.get(SECRET_KEYS.peerAuthToken)
@@ -813,7 +835,7 @@ function registerHandlers(rt: WorkerRuntime): void {
       return testPeerConnection({ baseUrl, token, timeoutMs: 4000 })
     }),
 
-    orca.panels.handle('peer.discoverOrca', async () => {
+    handleStrict('peer.discoverOrca', async () => {
       return discoverPairedOrcaPeers(rt.settings.peerServerPort || 17831)
     })
   )

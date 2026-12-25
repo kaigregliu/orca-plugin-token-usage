@@ -70,6 +70,14 @@
       <div id="toastBanner" class="toast hidden" role="status" aria-live="polite"></div>
 
       <main class="main-content">
+        <div id="loadErrorBanner" class="card load-error hidden" role="alert">
+          <div class="row-between">
+            <strong>Unable to load token usage</strong>
+            <button id="btnRetryLoad" class="btn btn-primary btn-sm" type="button">Retry</button>
+          </div>
+          <div id="loadErrorMessage" class="muted-xs mono"></div>
+        </div>
+
         <section id="viewOverview" class="view-section">
           <div id="kpiGrid" class="kpi-grid"></div>
 
