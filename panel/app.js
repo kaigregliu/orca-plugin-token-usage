@@ -1,4 +1,5 @@
 import {
+  buildPeerAddFeedback,
   computeHeatmapMonthLabels,
   formatSuggestedHostLabel,
   savePeerServerWithOptionalToken
@@ -16,6 +17,9 @@ const state = {
   loading: false,
   lastGeneratedToken: '',
   peerTestFeedback: {},
+  peerAddFeedback: null,
+  lastAddedPeerId: null,
+  scrollToAddedPeerId: null,
   discoveredPeers: [],
   dirtyServerForm: false,
   dirtyPricingTable: false,
@@ -172,21 +176,31 @@ function renderFilters(snap) {
   }
 }
 
+function showCostEnabled(snap) {
+  return Boolean(snap?.settings?.showCostEstimates)
+}
+
 function renderKpis(snap) {
   const k = snap.kpis
+  const showCost = showCostEnabled(snap)
   const cards = [
     {
       label: 'Total Tokens',
       value: formatTokens(k.totalTokens),
       sub: `${k.totalSessions.toLocaleString()} sessions · ${k.totalTurns.toLocaleString()} turns`
     },
-    {
-      label: 'Est. Cost',
-      value: formatCost(k.estimatedCostUsd),
-      sub: k.summaryOnlyTokens > 0
-        ? `Includes ${formatTokens(k.summaryOnlyTokens)} summary`
-        : 'Based on model rates'
-    },
+    ...(showCost
+      ? [
+          {
+            label: 'Est. Cost',
+            value: formatCost(k.estimatedCostUsd),
+            sub:
+              k.summaryOnlyTokens > 0
+                ? `Includes ${formatTokens(k.summaryOnlyTokens)} summary`
+                : 'Based on model rates'
+          }
+        ]
+      : []),
     {
       label: 'Active Days',
       value: String(k.activeDays),
@@ -204,7 +218,9 @@ function renderKpis(snap) {
     }
   ]
 
-  $('kpiGrid').innerHTML = cards
+  const grid = $('kpiGrid')
+  grid.classList.toggle('kpi-grid-4', cards.length === 4)
+  grid.innerHTML = cards
     .map(
       (c) => `<div class="kpi-card">
         <span class="kpi-label">${escapeHtml(c.label)}</span>
@@ -299,7 +315,8 @@ function renderHeatmap(snap) {
     }
     const cell = cells[Number(target.dataset.idx)]
     if (!cell) return
-    tooltip.innerHTML = `<strong>${escapeHtml(cell.day)}</strong> · ${formatTokens(cell.totalTokens)} tok · ${formatCost(cell.estimatedCostUsd)}<br><span class="muted-xs">${cell.sessions} session(s) · ${cell.turns} turn(s)</span>`
+    const costPart = showCostEnabled(snap) ? ` · ${formatCost(cell.estimatedCostUsd)}` : ''
+    tooltip.innerHTML = `<strong>${escapeHtml(cell.day)}</strong> · ${formatTokens(cell.totalTokens)} tok${costPart}<br><span class="muted-xs">${cell.sessions} session(s) · ${cell.turns} turn(s)</span>`
     tooltip.classList.remove('hidden')
     const cardRect = card.getBoundingClientRect()
     const left = Math.min(cardRect.width - tooltip.offsetWidth - 8, Math.max(8, ev.clientX - cardRect.left + 10))
@@ -368,6 +385,7 @@ function renderDistribution(snap) {
 
 function renderProviders(snap) {
   const providers = snap.providers || []
+  const showCost = showCostEnabled(snap)
   $('providersMeta').textContent = `${providers.length} active`
   if (providers.length === 0) {
     $('providersContainer').innerHTML =
@@ -386,21 +404,23 @@ function renderProviders(snap) {
             m.granularity === 'summary'
               ? ' <span class="badge badge-muted">summary</span>'
               : ''
+          const costPart = showCost ? ` · ${formatCost(m.estimatedCostUsd)}` : ''
           const cacheStr =
             m.granularity === 'turn'
               ? ` · ${(m.cacheHitRate * 100).toFixed(0)}% cache`
               : ''
           return `<div class="model-row">
             <div class="model-name" title="${escapeHtml(m.model)}">${escapeHtml(m.model)}${granBadge}</div>
-            <div class="model-stats">${formatTokens(m.totalTokens)} · ${formatCost(m.estimatedCostUsd)}${cacheStr}</div>
+            <div class="model-stats">${formatTokens(m.totalTokens)}${costPart}${cacheStr}</div>
           </div>`
         })
         .join('')
 
+      const providerCostPart = showCost ? ` · ${formatCost(p.estimatedCostUsd)}` : ''
       return `<div class="provider-card">
         <div class="provider-head">
           <span class="provider-title">${escapeHtml(p.label)} ${summaryBadge}</span>
-          <span class="provider-metrics">${formatTokens(p.totalTokens)} · ${formatCost(p.estimatedCostUsd)}</span>
+          <span class="provider-metrics">${formatTokens(p.totalTokens)}${providerCostPart}</span>
         </div>
         <div class="muted-xs">
           ${p.sessions} session(s) · ${p.turns} turn(s) · Cache ${(p.cacheHitRate * 100).toFixed(1)}% · Reasoning ${formatTokens(p.reasoningTokens)}
@@ -413,6 +433,7 @@ function renderProviders(snap) {
 
 function renderProjects(snap) {
   const projects = snap.projects || []
+  const showCost = showCostEnabled(snap)
   $('projectsMeta').textContent = `${projects.length} shown`
   if (projects.length === 0) {
     $('projectsContainer').innerHTML =
@@ -430,6 +451,7 @@ function renderProjects(snap) {
         )
         .join(' ')
       const branchText = proj.branches.length > 0 ? proj.branches.join(', ') : ''
+      const costCell = showCost ? `<td class="num">${formatCost(proj.estimatedCostUsd)}</td>` : ''
       return `<tr>
         <td>
           <div style="font-weight:500">${escapeHtml(proj.projectName)}</div>
@@ -437,11 +459,12 @@ function renderProjects(snap) {
         </td>
         <td class="num">${proj.sessions}</td>
         <td class="num">${formatTokens(proj.totalTokens)}</td>
-        <td class="num">${formatCost(proj.estimatedCostUsd)}</td>
+        ${costCell}
       </tr>`
     })
     .join('')
 
+  const costHeader = showCost ? '<th class="num">Cost</th>' : ''
   $('projectsContainer').innerHTML = `
     <div class="table-wrap">
       <table class="data-table">
@@ -450,7 +473,7 @@ function renderProjects(snap) {
             <th>Project</th>
             <th class="num">Sess.</th>
             <th class="num">Tokens</th>
-            <th class="num">Cost</th>
+            ${costHeader}
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -488,6 +511,40 @@ function updateSuggestedHostPillSelection() {
   for (const btn of row.querySelectorAll('.host-pill')) {
     btn.classList.toggle('active', btn.dataset.host === currentHost)
   }
+}
+
+function renderPeerAddFeedbackBanner() {
+  const box = $('peerAddFeedback')
+  const fb = state.peerAddFeedback
+  if (!fb) {
+    box.className = 'peer-feedback hidden'
+    box.innerHTML = ''
+    return
+  }
+
+  const variantClass =
+    fb.variant === 'success'
+      ? 'is-success'
+      : fb.variant === 'error'
+        ? 'is-error'
+        : 'is-warning'
+
+  const iconSvg =
+    fb.variant === 'success'
+      ? '<svg class="peer-feedback-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>'
+      : fb.variant === 'error'
+        ? '<svg class="peer-feedback-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>'
+        : '<svg class="peer-feedback-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>'
+
+  box.className = `peer-feedback ${variantClass}`
+  box.innerHTML = `
+    ${iconSvg}
+    <div class="peer-feedback-body">
+      <div class="peer-feedback-title">${escapeHtml(fb.title)}</div>
+      <div class="peer-feedback-detail">${escapeHtml(fb.detail)}</div>
+    </div>
+    <button type="button" class="peer-feedback-close" aria-label="Dismiss notification" title="Dismiss">&times;</button>
+  `
 }
 
 function renderSourcesAndPeers(snap, options = {}) {
@@ -634,22 +691,27 @@ function renderSourcesAndPeers(snap, options = {}) {
             <strong>${escapeHtml(d.name)}</strong> <span class="badge badge-muted">${escapeHtml(d.hostPlatform)}</span>
             <div class="muted-xs mono">${escapeHtml(d.suggestedBaseUrl)}</div>
           </div>
-          <button type="button" class="btn btn-primary btn-sm add-discovered-peer" data-name="${escapeHtml(d.name)}" data-url="${escapeHtml(d.suggestedBaseUrl)}">Add</button>
+          <button type="button" class="btn btn-primary btn-sm add-discovered-peer" data-name="${escapeHtml(d.name)}" data-url="${escapeHtml(d.suggestedBaseUrl)}">+ Add</button>
         </div>`
       )
       .join('')
   }
 
+  // Inline peer-add feedback banner
+  renderPeerAddFeedbackBanner()
+
   // Remote peers list
   const peers = snap.peers || []
   const remoteConfigs = snap.settings.remotePeers || []
   const statusById = new Map(peers.map((p) => [p.id, p]))
-  $('remotePeersList').innerHTML =
+  const remoteListEl = $('remotePeersList')
+  remoteListEl.innerHTML =
     remoteConfigs.length === 0
       ? '<div class="muted-xs">No remote peers configured yet. Add a machine or click Discover Paired Orca.</div>'
       : remoteConfigs
           .map((cfg) => {
             const st = statusById.get(cfg.id)
+            const isJustAdded = Boolean(state.lastAddedPeerId && cfg.id === state.lastAddedPeerId)
             let statusHtml = '<span class="badge badge-muted">Pending</span>'
             if (!cfg.enabled || st?.status === 'disabled') {
               statusHtml = '<span class="badge badge-muted">Disabled</span>'
@@ -662,11 +724,15 @@ function renderSourcesAndPeers(snap, options = {}) {
             }
             const fb = state.peerTestFeedback[cfg.id]
             const fbHtml = fb ? `<div class="muted-xs">${escapeHtml(fb)}</div>` : ''
-            return `<div class="source-item">
+            const addedBadge = isJustAdded
+              ? '<span class="badge badge-just-added">Just added</span>'
+              : ''
+            return `<div class="source-item${isJustAdded ? ' peer-row-added' : ''}" data-peer-id="${escapeHtml(cfg.id)}">
               <div class="row-between">
                 <label class="toggle-inline">
                   <input type="checkbox" class="peer-enable-toggle" data-id="${escapeHtml(cfg.id)}"${cfg.enabled ? ' checked' : ''} />
                   <strong style="color:var(--orca-foreground)">${escapeHtml(cfg.name)}</strong>
+                  ${addedBadge}
                 </label>
                 ${statusHtml}
               </div>
@@ -681,6 +747,22 @@ function renderSourcesAndPeers(snap, options = {}) {
             </div>`
           })
           .join('')
+
+  if (state.scrollToAddedPeerId) {
+    const targetId = state.scrollToAddedPeerId
+    state.scrollToAddedPeerId = null
+    for (const row of remoteListEl.querySelectorAll('.source-item[data-peer-id]')) {
+      if (row.dataset.peerId === targetId) {
+        row.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        break
+      }
+    }
+  }
+
+  // Cost & Model Pricing visibility toggle
+  const showCost = showCostEnabled(snap)
+  $('showCostToggle').checked = showCost
+  $('pricingCard').classList.toggle('hidden', !showCost)
 
   // Pricing table (preserve unsaved or focused pricing rate inputs during background updates)
   const pricingWrap = $('pricingTableWrap')
@@ -965,25 +1047,84 @@ function wireEvents() {
     }
   })
 
+  $('showCostToggle').addEventListener('change', async (ev) => {
+    const enabled = ev.target.checked
+    try {
+      await orca.plugin.request('display.setShowCost', { enabled })
+      await fetchDashboard(false)
+      showToast(
+        enabled
+          ? 'Enabled estimated cost and model pricing'
+          : 'Hid estimated cost and model pricing'
+      )
+    } catch (err) {
+      ev.target.checked = !enabled
+      showToast(`Update failed: ${err?.message || err}`, true)
+    }
+  })
+
+  $('peerAddFeedback').addEventListener('click', (ev) => {
+    if (!ev.target.closest('.peer-feedback-close')) return
+    state.peerAddFeedback = null
+    renderPeerAddFeedbackBanner()
+  })
+
+  async function addRemotePeer({ name, baseUrl, fromDiscovered = false }) {
+    if (!state.snapshot) return false
+    const cleanName = String(name || '').trim()
+    const cleanUrl = String(baseUrl || '').trim().replace(/\/+$/, '')
+    if (!cleanName || !cleanUrl) return false
+
+    const newPeer = {
+      id: `peer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      baseUrl: cleanUrl,
+      enabled: true
+    }
+    const next = [...(state.snapshot.settings.remotePeers || []), newPeer]
+    try {
+      const saveRes = await orca.plugin.request('peer.saveRemotes', { peers: next })
+      if (fromDiscovered) {
+        state.discoveredPeers = state.discoveredPeers.filter(
+          (p) => p.suggestedBaseUrl.replace(/\/+$/, '') !== cleanUrl
+        )
+      }
+      await fetchDashboard(false)
+      const savedPeers = state.snapshot?.settings?.remotePeers || []
+      const statuses = state.snapshot?.peers || saveRes?.peers || []
+      const feedback = buildPeerAddFeedback(newPeer, statuses, savedPeers)
+      state.peerAddFeedback = feedback
+      state.lastAddedPeerId = feedback.peerId
+      state.scrollToAddedPeerId = feedback.peerId
+      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
+      showToast(feedback.title, feedback.variant === 'error')
+      return feedback.variant !== 'error'
+    } catch (err) {
+      const msg = err?.message || String(err || 'Unknown error')
+      state.peerAddFeedback = {
+        variant: 'error',
+        peerId: null,
+        title: `Failed to add "${cleanName}"`,
+        detail: `${cleanUrl} · ${msg}`
+      }
+      renderPeerAddFeedbackBanner()
+      showToast(`Failed to add peer: ${msg}`, true)
+      return false
+    }
+  }
+
   $('discoveredPeersBox').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('.add-discovered-peer')
     if (!btn || !state.snapshot) return
+    btn.disabled = true
     try {
-      const next = [
-        ...(state.snapshot.settings.remotePeers || []),
-        {
-          id: `peer-${Date.now()}`,
-          name: btn.dataset.name,
-          baseUrl: btn.dataset.url,
-          enabled: true
-        }
-      ]
-      await orca.plugin.request('peer.saveRemotes', { peers: next })
-      state.discoveredPeers = state.discoveredPeers.filter((p) => p.suggestedBaseUrl !== btn.dataset.url)
-      await fetchDashboard(false)
-      showToast(`Added peer ${btn.dataset.name}`)
-    } catch (err) {
-      showToast(`Failed to add discovered peer: ${err?.message || err}`, true)
+      await addRemotePeer({
+        name: btn.dataset.name,
+        baseUrl: btn.dataset.url,
+        fromDiscovered: true
+      })
+    } finally {
+      btn.disabled = false
     }
   })
 
@@ -993,18 +1134,10 @@ function wireEvents() {
     const name = $('peerNameInput').value.trim()
     const baseUrl = $('peerUrlInput').value.trim().replace(/\/+$/, '')
     if (!name || !baseUrl) return
-    const next = [
-      ...(state.snapshot.settings.remotePeers || []),
-      { id: `peer-${Date.now()}`, name, baseUrl, enabled: true }
-    ]
-    try {
-      await orca.plugin.request('peer.saveRemotes', { peers: next })
+    const ok = await addRemotePeer({ name, baseUrl, fromDiscovered: false })
+    if (ok) {
       $('peerNameInput').value = ''
       $('peerUrlInput').value = ''
-      await fetchDashboard(false)
-      showToast(`Added peer ${name}`)
-    } catch (err) {
-      showToast(`Failed to add peer: ${err?.message || err}`, true)
     }
   })
 
@@ -1012,10 +1145,15 @@ function wireEvents() {
     if (!state.snapshot) return
     const removeBtn = ev.target.closest('.remove-peer-btn')
     if (removeBtn) {
+      const removedId = removeBtn.dataset.id
       try {
         const next = (state.snapshot.settings.remotePeers || []).filter(
-          (p) => p.id !== removeBtn.dataset.id
+          (p) => p.id !== removedId
         )
+        if (state.lastAddedPeerId === removedId) {
+          state.lastAddedPeerId = null
+          state.peerAddFeedback = null
+        }
         await orca.plugin.request('peer.saveRemotes', { peers: next })
         await fetchDashboard(false)
         showToast('Removed peer')

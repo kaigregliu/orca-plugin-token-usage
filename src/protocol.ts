@@ -37,6 +37,10 @@ declare module 'orca' {
       input: { customPaths: CustomSourcePath[] }
       output: { ok: true }
     }
+    'display.setShowCost': {
+      input: { enabled: boolean }
+      output: { ok: true; showCostEstimates: boolean; showCostInStatusBar: boolean }
+    }
     'pricing.save': {
       input: { pricing: PricingTable }
       output: { ok: true; pricing: PricingTable }

@@ -113,3 +113,60 @@ export async function savePeerServerWithOptionalToken(options) {
 
   return { savedToken, serverRes }
 }
+
+/**
+ * Builds high-visibility inline feedback for the Remote Peer Machines card after adding a peer.
+ * Distinguishes online peers (success), saved-but-unreachable/offline peers (warning),
+ * and rejected/invalid entries (error).
+ */
+export function buildPeerAddFeedback(addedPeer, peerStatuses, savedRemotePeers) {
+  const name =
+    String(addedPeer?.name || '').trim() ||
+    String(addedPeer?.baseUrl || '').trim() ||
+    'Peer'
+  const baseUrl = String(addedPeer?.baseUrl || '').trim()
+  const peerId = String(addedPeer?.id || '').trim()
+
+  if (Array.isArray(savedRemotePeers) && peerId) {
+    const persisted = savedRemotePeers.some((p) => p && p.id === peerId)
+    if (!persisted) {
+      return {
+        variant: 'error',
+        peerId: null,
+        title: `Could not add "${name}"`,
+        detail: `${baseUrl || 'Invalid URL'} — enter a valid http:// or https:// peer URL.`
+      }
+    }
+  }
+
+  const statuses = Array.isArray(peerStatuses) ? peerStatuses : []
+  const st =
+    (peerId && statuses.find((p) => p && p.id === peerId)) ||
+    (baseUrl && statuses.find((p) => p && p.baseUrl === baseUrl)) ||
+    null
+
+  if (st?.status === 'online') {
+    const aliasNote = st.alias && st.alias !== name ? ` (${st.alias})` : ''
+    const platformNote = st.platform ? ` · ${st.platform}` : ''
+    return {
+      variant: 'success',
+      peerId: st.id || peerId || null,
+      title: `Added "${name}" — Online`,
+      detail: `Connected to ${st.baseUrl || baseUrl}${aliasNote}${platformNote}. Usage totals synced.`
+    }
+  }
+
+  const resolvedUrl = st?.baseUrl || baseUrl
+  const reason = st?.error
+    ? st.error
+    : st?.status === 'offline'
+      ? 'Peer is offline; cached data will be used when available.'
+      : 'Peer did not respond yet. Verify its Peer HTTP server and shared Bearer token, then click Test.'
+
+  return {
+    variant: 'warning',
+    peerId: st?.id || peerId || null,
+    title: `Added "${name}" — Currently unreachable`,
+    detail: resolvedUrl ? `${resolvedUrl} · ${reason}` : reason
+  }
+}

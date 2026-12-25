@@ -40,7 +40,7 @@ import type {
   UsageOrigin
 } from './types.ts'
 
-export const PLUGIN_VERSION = '0.1.1'
+export const PLUGIN_VERSION = '0.1.2'
 
 export const PROVIDER_LABELS: Record<ProviderId, string> = {
   antigravity: 'Antigravity',
@@ -781,10 +781,14 @@ export function formatCostUsd(usd: number): string {
 }
 
 export function formatSummaryText(snapshot: DashboardSnapshot): string {
-  const { kpis, query, providers } = snapshot
+  const { kpis, query, providers, settings } = snapshot
+  const showCost = Boolean(settings.showCostEstimates)
+  const totalLine = showCost
+    ? `Total: ${formatTokensCompact(kpis.totalTokens)} tokens (${kpis.totalTokens.toLocaleString('en-US')}) | Est. Cost: ${formatCostUsd(kpis.estimatedCostUsd)}`
+    : `Total: ${formatTokensCompact(kpis.totalTokens)} tokens (${kpis.totalTokens.toLocaleString('en-US')})`
   const lines = [
     `Orca Token Usage (${query.range}, machine=${query.machineId}, origin=${query.origin})`,
-    `Total: ${formatTokensCompact(kpis.totalTokens)} tokens (${kpis.totalTokens.toLocaleString('en-US')}) | Est. Cost: ${formatCostUsd(kpis.estimatedCostUsd)}`,
+    totalLine,
     `Breakdown: Input ${formatTokensCompact(kpis.inputTokens)} | Cache Read ${formatTokensCompact(kpis.cacheReadTokens)} | Cache Write ${formatTokensCompact(kpis.cacheWriteTokens)} | Output ${formatTokensCompact(kpis.outputTokens)} | Reasoning ${formatTokensCompact(kpis.reasoningTokens)}`,
     `Cache Hit Rate: ${(kpis.cacheHitRate * 100).toFixed(1)}% | Active Days: ${kpis.activeDays} | Sessions: ${kpis.totalSessions}`
   ]
@@ -792,7 +796,9 @@ export function formatSummaryText(snapshot: DashboardSnapshot): string {
     lines.push('Providers:')
     for (const p of providers) {
       lines.push(
-        `  - ${p.label}: ${formatTokensCompact(p.totalTokens)} (${formatCostUsd(p.estimatedCostUsd)}, ${p.sessions} sessions)`
+        showCost
+          ? `  - ${p.label}: ${formatTokensCompact(p.totalTokens)} (${formatCostUsd(p.estimatedCostUsd)}, ${p.sessions} sessions)`
+          : `  - ${p.label}: ${formatTokensCompact(p.totalTokens)} (${p.sessions} sessions)`
       )
     }
   }
