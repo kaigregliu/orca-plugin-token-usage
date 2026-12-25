@@ -1,13 +1,13 @@
 # Token Usage (`orca-plugin-token-usage`)
 
-Cross-platform Orca plugin for tracking AI coding agent token usage and estimated cost across **Antigravity**, **Codex**, **Kimi CLI**, **Claude Code**, **Grok Build (Cursor)**, **OpenCode**, **GLM / ZCode**, **Hermes Agent**, **MiniMax Code**, **MiMo Code**, **Gemini CLI**, **Windows WSL**, and **peer Orca machines**.
+Cross-platform Orca plugin for tracking AI coding agent token usage and estimated cost across **Antigravity**, **Codex**, **Kimi CLI / Code**, **Claude Code**, **Grok Build (Cursor)**, **OpenCode**, **GLM / ZCode**, **Hermes Agent**, **MiniMax Code**, **MiMo Code**, **Gemini CLI**, **DeepSeek Harness**, **Cline**, **Roo Code**, **Kilo Code**, **Pi / OMP**, **Windows WSL**, and **peer Orca machines**.
 
 ## Features
 
 - **Hybrid Data Source Layer (Local Raw Logs + Orca Host API Enrichment)**
   - **Antigravity** (Orca internal `agy-sessions` + external IDE `~/.gemini/antigravity` + CLI `~/.gemini/antigravity-cli`): zero-dependency read-only `node:sqlite` reader with WAL-safe temporary copies, pure-TypeScript protobuf decoder for `gen_metadata` and `steps`, and `conversation_summaries.db` workspace/subagent attribution.
   - **Codex** (`$CODEX_HOME/sessions/**/rollout-*.jsonl` or `~/.codex/sessions`): streaming JSONL parser accumulating per-turn `last_token_usage` deltas with duplicate cumulative-total snapshot protection and disjoint token decomposition.
-  - **Kimi CLI** (`~/.kimi/sessions/<workspace_hash>/<session_id>/wire.jsonl`): `StatusUpdate` parser deduplicated by `message_id`, resolving workspace paths via `kimi.json` and default model via `config.toml`.
+  - **Kimi CLI / Code** (`~/.kimi/sessions/<workspace_hash>/<session_id>/wire.jsonl` and `~/.kimi-code/sessions/<wd_dir>/session_<uuid>/agents/<agentId>/wire.jsonl`): v1 `StatusUpdate` parser deduplicated by `message_id` plus v2 `usage.record` parser with `state.json` workspace resolution and subagent attribution.
   - **Claude Code** (`$CLAUDE_CONFIG_DIR/projects/**/*.jsonl` or `~/.claude/projects`): assistant usage parser deduplicating streaming partial chunks by `message.id` and attributing sidechain subagents.
   - **Grok Build (Cursor)** (`$GROK_HOME/sessions/**/usage.json` or `~/.grok/sessions`): per-turn `modelUsage` parser with disjoint input/cache/output/reasoning accounting and workspace resolution via `summary.json`, `.cwd`, or encoded directory names.
   - **OpenCode** (`$OPENCODE_DATA_DIR/opencode.db` or `$XDG_DATA_HOME/opencode`): WAL-safe SQLite reader for `message` and `session` tables plus legacy `storage/message/**/*.json` fallback without double-counting migrated messages.
@@ -16,6 +16,9 @@ Cross-platform Orca plugin for tracking AI coding agent token usage and estimate
   - **MiniMax Code** (`$MINIMAX_HOME/sqlite.db` or `~/.minimax`): WAL-safe SQLite reader for `token_usage` that suppresses duplicate embedded OpenCode rows whenever OpenCode scanning is active.
   - **MiMo Code** (`$MIMOCODE_DATA_DIR/mimocode.db` or `$XDG_DATA_HOME/mimocode`): WAL-safe SQLite reader for `message` and `session` tables.
   - **Gemini CLI** (`$GEMINI_CLI_HOME/tmp/**/chats/session-*.json` or `~/.gemini/tmp`): JSON session parser resolving `.project_root` workspaces and decomposing cached input, tool output, and thinking tokens.
+  - **DeepSeek Harness (`dsh`)** (`$DSH_HOME` or `~/.dsh`): decompresses `sessions/**/*.jsonl.zstd` turn usage events via Node `zlib.zstdDecompressSync` with non-overlapping fallback to `storages/session_projcache/sessions/*.json` session totals.
+  - **Cline / Roo Code / Kilo Code** (VS Code, Insiders, Cursor, Windsurf, Antigravity, VSCodium, and WSL VS Code Server `globalStorage`): parses `tasks/<taskId>/ui_messages.json` `api_req_started` events enriched by `state/taskHistory.json` with OpenAI-inclusive vs. Anthropic-disjoint accounting.
+  - **Pi / Oh-My-Pi (`pi`)** (`$PI_CODING_AGENT_SESSION_DIR`, `~/.pi/agent/sessions`, and `~/.omp/agent/sessions`): streaming JSONL parser tracking `session` headers, `model_change` events, and all billed assistant `message` usage entries across tree branches.
   - **Orca Enrichment & Fallback**: enriches workspace paths and session IDs via `workspace.list`, `project.list`, and `agent.listSessions` (`history:read`), and includes summary-granularity fallback rows for other Orca-supported agents (e.g. Muse).
   - **Incremental Caching**: caches per-file compact numeric buckets in chunked `orca.storage` entries keyed by `(mtimeMs, size, walMtimeMs, walSize)`, without storing conversation text.
   - **Cross-Platform & WSL**: auto-discovers Windows, macOS, Linux, optional running Windows WSL distros (`\\wsl.localhost\<distro>` / `\\wsl$\<distro>`), and user-added custom paths.
