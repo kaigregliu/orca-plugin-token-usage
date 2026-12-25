@@ -7,7 +7,13 @@ import {
 import { antigravityAdapter } from './adapters/antigravity.ts'
 import { claudeAdapter } from './adapters/claude.ts'
 import { codexAdapter } from './adapters/codex.ts'
+import { geminiCliAdapter } from './adapters/gemini-cli.ts'
+import { grokAdapter } from './adapters/grok.ts'
+import { hermesAdapter } from './adapters/hermes.ts'
 import { kimiAdapter } from './adapters/kimi.ts'
+import { minimaxAdapter } from './adapters/minimax.ts'
+import { mimocodeAdapter, opencodeAdapter } from './adapters/opencode-sqlite.ts'
+import { zcodeAdapter } from './adapters/zcode.ts'
 import {
   type OrcaEnrichmentData,
   buildOrcaFallbackBuckets,
@@ -50,7 +56,14 @@ export const ALL_LOCAL_ADAPTERS: readonly UsageAdapter[] = [
   antigravityAdapter,
   codexAdapter,
   kimiAdapter,
-  claudeAdapter
+  claudeAdapter,
+  grokAdapter,
+  opencodeAdapter,
+  zcodeAdapter,
+  hermesAdapter,
+  minimaxAdapter,
+  mimocodeAdapter,
+  geminiCliAdapter
 ]
 
 export interface LocalScanOutput {
