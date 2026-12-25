@@ -1,0 +1,189 @@
+{
+  "manifestVersion": 2,
+  "id": "token-usage",
+  "name": "Token Usage",
+  "version": "0.1.0",
+  "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI, Claude Code, WSL, and peer Orca machines.",
+  "author": {
+    "name": "kaigregliu",
+    "url": "https://github.com/kaigregliu"
+  },
+  "repository": "https://github.com/kaigregliu/orca-plugin-token-usage",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "token-usage",
+        "title": "Token Usage",
+        "icon": "bar-chart-3",
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "token-usage-today",
+        "text": "Tokens: --",
+        "icon": "bar-chart-3",
+        "tone": "neutral",
+        "tooltip": "Today's AI coding agent token usage and estimated cost",
+        "alignment": "right",
+        "command": "token-usage.openPanel"
+      }
+    ],
+    "commands": [
+      {
+        "id": "token-usage.openPanel",
+        "title": "Token Usage: Show Summary & Open Panel",
+        "when": "global"
+      },
+      {
+        "id": "token-usage.refresh",
+        "title": "Token Usage: Refresh Usage Data",
+        "when": "global"
+      },
+      {
+        "id": "token-usage.copySummary",
+        "title": "Token Usage: Copy Today's Summary",
+        "when": "global"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "machineAlias",
+        "title": "Machine Display Name",
+        "description": "Friendly label for this machine in multi-machine views. Defaults to the OS hostname.",
+        "type": "string",
+        "default": "",
+        "maxLength": 64,
+        "placeholder": "e.g. Windows Desktop, Mac Mini"
+      },
+      {
+        "key": "enableAntigravity",
+        "title": "Scan Antigravity Sessions",
+        "description": "Read local Antigravity SQLite conversation databases (Orca internal and external IDE/CLI).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableCodex",
+        "title": "Scan Codex Sessions",
+        "description": "Read local Codex rollout JSONL logs ($CODEX_HOME or ~/.codex/sessions).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableKimi",
+        "title": "Scan Kimi CLI Sessions",
+        "description": "Read local Kimi CLI wire.jsonl session logs (~/.kimi/sessions).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableClaude",
+        "title": "Scan Claude Code Sessions",
+        "description": "Read local Claude Code JSONL logs ($CLAUDE_CONFIG_DIR or ~/.claude/projects).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableWslScan",
+        "title": "Scan Windows WSL Distributions",
+        "description": "Also discover agent logs inside running WSL distributions on Windows (\\\\wsl.localhost\\<distro>).",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "showCostInStatusBar",
+        "title": "Show Estimated Cost in Status Bar",
+        "description": "Include estimated USD cost beside today's token count in the Orca status bar.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "Auto-Refresh Interval (Seconds)",
+        "description": "How often to incrementally scan local sources and refresh the status bar.",
+        "type": "integer",
+        "default": 120,
+        "minimum": 30,
+        "maximum": 3600
+      },
+      {
+        "key": "customPathsJson",
+        "title": "Custom Data Source Paths (JSON)",
+        "description": "JSON array of custom source roots: [{\"id\",\"provider\",\"path\",\"label\",\"enabled\"}]. Also configurable inside the Token Usage panel.",
+        "type": "string",
+        "default": "[]",
+        "multiline": true,
+        "maxLength": 10000
+      },
+      {
+        "key": "peerServerEnabled",
+        "title": "Enable Peer HTTP Server",
+        "description": "Expose read-only aggregated token summaries over HTTP for your other Orca machines (requires Bearer token in Secrets).",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "peerServerHost",
+        "title": "Peer HTTP Server Bind Host",
+        "description": "Bind address for the read-only Peer HTTP server (e.g. 127.0.0.1 or your Tailscale/LAN IP).",
+        "type": "string",
+        "default": "127.0.0.1",
+        "maxLength": 128,
+        "placeholder": "127.0.0.1"
+      },
+      {
+        "key": "peerServerPort",
+        "title": "Peer HTTP Server Port",
+        "description": "TCP port for the read-only Peer HTTP server.",
+        "type": "integer",
+        "default": 17831,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "remotePeersJson",
+        "title": "Remote Peer Machines (JSON)",
+        "description": "JSON array of remote peers: [{\"id\",\"name\",\"baseUrl\",\"enabled\"}]. Also configurable inside the Token Usage panel.",
+        "type": "string",
+        "default": "[]",
+        "multiline": true,
+        "maxLength": 10000
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}

@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Token Usage</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-header">
+        <div class="header-row">
+          <div class="brand">
+            <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 3v18h18" />
+              <path d="M18 17V9" />
+              <path d="M13 17V5" />
+              <path d="M8 17v-3" />
+            </svg>
+            <div class="brand-text">
+              <h1>Token Usage</h1>
+              <span id="lastScanLabel" class="muted-xs">Scanning…</span>
+            </div>
+          </div>
+          <div class="header-actions">
+            <button id="btnRefresh" class="btn btn-icon" type="button" title="Refresh usage data">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+            </button>
+            <button id="btnExportCsv" class="btn btn-ghost" type="button" title="Export filtered report as CSV">CSV</button>
+            <button id="btnExportJson" class="btn btn-ghost" type="button" title="Export filtered report as JSON">JSON</button>
+          </div>
+        </div>
+
+        <nav class="tab-bar" role="tablist" aria-label="Token Usage Views">
+          <button id="tabOverview" class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+          <button id="tabSources" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="sources">Sources &amp; Peers</button>
+        </nav>
+
+        <div id="filterBar" class="filter-bar">
+          <div class="filter-row">
+            <select id="machineSelect" class="select-ctrl" aria-label="Machine filter"></select>
+            <select id="originSelect" class="select-ctrl" aria-label="Origin filter">
+              <option value="all">All Origins</option>
+              <option value="orca">Orca Only</option>
+              <option value="external">External Only</option>
+            </select>
+          </div>
+          <div class="filter-row filter-row-bottom">
+            <div id="rangePills" class="pill-group" role="group" aria-label="Time range">
+              <button type="button" class="pill" data-range="today">Today</button>
+              <button type="button" class="pill" data-range="7d">7d</button>
+              <button type="button" class="pill active" data-range="30d">30d</button>
+              <button type="button" class="pill" data-range="90d">90d</button>
+              <button type="button" class="pill" data-range="all">All</button>
+            </div>
+            <label class="toggle-inline" title="Include subagent / sidechain turns">
+              <input id="subagentsToggle" type="checkbox" checked />
+              <span>Subagents</span>
+            </label>
+          </div>
+          <div id="machineStatusStrip" class="machine-strip"></div>
+        </div>
+      </header>
+
+      <div id="toastBanner" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <main class="main-content">
+        <section id="viewOverview" class="view-section">
+          <div id="kpiGrid" class="kpi-grid"></div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Daily Activity Heatmap</h2>
+              <span id="heatmapMeta" class="muted-xs">Last 91 days (UTC)</span>
+            </div>
+            <div id="heatmapContainer" class="heatmap-wrap"></div>
+            <div id="heatmapTooltip" class="heatmap-tooltip hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Token Distribution</h2>
+              <span id="distributionMeta" class="muted-xs"></span>
+            </div>
+            <div id="distributionContainer"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Providers &amp; Models</h2>
+              <span id="providersMeta" class="muted-xs"></span>
+            </div>
+            <div id="providersContainer" class="stack-sm"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Top Projects &amp; Workspaces</h2>
+              <span id="projectsMeta" class="muted-xs"></span>
+            </div>
+            <div id="projectsContainer"></div>
+          </div>
+        </section>
+
+        <section id="viewSources" class="view-section hidden">
+          <div class="card">
+            <div class="card-header">
+              <h2>Local Data Sources</h2>
+              <button id="btnForceRescan" class="btn btn-ghost btn-sm" type="button">Full Rescan</button>
+            </div>
+            <div id="wslRow" class="setting-row hidden">
+              <label class="toggle-inline">
+                <input id="wslToggle" type="checkbox" />
+                <span>Scan running Windows WSL distributions (<code>\\wsl.localhost\…</code>)</span>
+              </label>
+            </div>
+            <div id="sourcesList" class="stack-sm"></div>
+
+            <div class="subsection">
+              <h3>Custom Source Paths</h3>
+              <div id="customPathsList" class="stack-xs"></div>
+              <form id="addCustomPathForm" class="inline-form">
+                <select id="customPathProvider" class="select-ctrl">
+                  <option value="antigravity">Antigravity</option>
+                  <option value="codex">Codex</option>
+                  <option value="kimi">Kimi CLI</option>
+                  <option value="claude">Claude Code</option>
+                </select>
+                <input id="customPathInput" class="input-ctrl" type="text" placeholder="Absolute path to logs/sessions folder" required />
+                <input id="customPathLabel" class="input-ctrl" type="text" placeholder="Label (optional)" />
+                <button class="btn btn-primary btn-sm" type="submit">Add Path</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>This Machine &amp; Peer HTTP Server</h2>
+              <span id="peerServerBadge" class="badge badge-muted">Stopped</span>
+            </div>
+            <p class="muted-xs help-text">
+              Exposes strictly read-only numeric summaries (<code>/v1/meta</code>, <code>/v1/usage</code>) authenticated with a Bearer token stored in Orca Secrets. Zero conversation content is ever shared.
+            </p>
+            <div class="form-grid">
+              <label class="field">
+                <span>Machine Alias</span>
+                <input id="inputMachineAlias" class="input-ctrl" type="text" maxlength="64" placeholder="e.g. Windows Desktop" />
+              </label>
+              <div class="field">
+                <span>Machine ID</span>
+                <code id="labelMachineId" class="code-box">—</code>
+              </div>
+              <label class="field">
+                <span>Bind Host</span>
+                <input id="inputPeerHost" class="input-ctrl" type="text" placeholder="127.0.0.1 or Tailscale IP" />
+              </label>
+              <label class="field">
+                <span>Port</span>
+                <input id="inputPeerPort" class="input-ctrl" type="number" min="1024" max="65535" />
+              </label>
+            </div>
+            <div class="row-between">
+              <label class="toggle-inline">
+                <input id="peerServerEnabled" type="checkbox" />
+                <span>Enable Read-Only Peer HTTP Server</span>
+              </label>
+              <button id="btnSaveServer" class="btn btn-primary btn-sm" type="button">Save Server</button>
+            </div>
+            <div id="peerServerError" class="alert-warn hidden"></div>
+
+            <div class="subsection">
+              <div class="row-between">
+                <h3>Shared Bearer Token (Encrypted Secrets)</h3>
+                <span id="tokenStatusBadge" class="badge badge-muted">Not Set</span>
+              </div>
+              <div id="secretsUnavailableWarn" class="alert-warn hidden">
+                OS keyring is unavailable on this host; secrets cannot be saved at rest.
+              </div>
+              <div class="inline-form">
+                <input id="inputBearerToken" class="input-ctrl" type="password" placeholder="Paste shared Bearer token" autocomplete="off" />
+                <button id="btnSaveToken" class="btn btn-secondary btn-sm" type="button">Save Token</button>
+                <button id="btnGenerateToken" class="btn btn-ghost btn-sm" type="button">Generate</button>
+                <button id="btnCopyGeneratedToken" class="btn btn-ghost btn-sm hidden" type="button">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Remote Peer Machines</h2>
+              <button id="btnDiscoverPeers" class="btn btn-ghost btn-sm" type="button">Discover Paired Orca</button>
+            </div>
+            <div id="discoveredPeersBox" class="stack-xs hidden"></div>
+            <div id="remotePeersList" class="stack-sm"></div>
+            <form id="addPeerForm" class="inline-form">
+              <input id="peerNameInput" class="input-ctrl" type="text" placeholder="Name (e.g. Mac Mini)" required />
+              <input id="peerUrlInput" class="input-ctrl" type="url" placeholder="http://100.x.y.z:17831" required />
+              <button class="btn btn-primary btn-sm" type="submit">Add Peer</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Model Pricing (USD / 1M Tokens)</h2>
+              <div class="row-gap-xs">
+                <button id="btnResetPricing" class="btn btn-ghost btn-sm" type="button">Reset</button>
+                <button id="btnSavePricing" class="btn btn-primary btn-sm" type="button">Save Rates</button>
+              </div>
+            </div>
+            <div id="pricingTableWrap" class="table-wrap"></div>
+            <form id="addPricingRowForm" class="inline-form">
+              <input id="newPricingModel" class="input-ctrl" type="text" placeholder="Model prefix (e.g. gpt-5.2)" required />
+              <button class="btn btn-secondary btn-sm" type="submit">Add Model</button>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
