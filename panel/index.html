@@ -193,6 +193,16 @@
                 <h3>Shared Bearer Token (Encrypted Secrets)</h3>
                 <span id="tokenStatusBadge" class="badge badge-muted">Not Set</span>
               </div>
+              <div class="token-sync-notice" role="note">
+                <svg class="token-sync-notice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <path d="M12 16v-4" />
+                  <path d="M12 8h.01" />
+                </svg>
+                <div>
+                  <strong>Same token required on every machine</strong> — click <strong>Generate</strong> on ONE machine, copy it, and paste the exact same token into all other machines.
+                </div>
+              </div>
               <div id="secretsUnavailableWarn" class="alert-warn hidden">
                 OS keyring is unavailable on this host; secrets cannot be saved at rest.
               </div>
@@ -202,6 +212,13 @@
                 <button id="btnGenerateToken" class="btn btn-ghost btn-sm" type="button">Generate</button>
                 <button id="btnCopyGeneratedToken" class="btn btn-ghost btn-sm hidden" type="button">Copy</button>
               </div>
+              <div id="generatedTokenBanner" class="generated-token-banner hidden" role="status" aria-live="polite">
+                <div class="generated-token-banner-text">
+                  <div class="generated-token-banner-title">New token generated &amp; saved on this machine</div>
+                  <div>Copy this exact token now and paste it into your other Orca machines so they match.</div>
+                </div>
+                <button id="btnCopyGeneratedBannerToken" class="btn btn-primary btn-sm" type="button">Copy Token</button>
+              </div>
               <div class="muted-xs">Clicking <strong>Save Server</strong> also saves any new Bearer token entered here.</div>
             </div>
           </div>
@@ -209,16 +226,11 @@
           <div class="card">
             <div class="card-header">
               <h2>Remote Peer Machines</h2>
-              <button id="btnDiscoverPeers" class="btn btn-ghost btn-sm" type="button">Discover Paired Orca</button>
+              <button id="btnDiscoverPeers" class="btn btn-primary btn-sm" type="button">Discover Paired Orca</button>
             </div>
             <div id="discoveredPeersBox" class="stack-xs hidden"></div>
             <div id="peerAddFeedback" class="peer-feedback hidden" role="status" aria-live="polite"></div>
             <div id="remotePeersList" class="stack-sm"></div>
-            <form id="addPeerForm" class="inline-form">
-              <input id="peerNameInput" class="input-ctrl" type="text" placeholder="Name (e.g. Mac Mini)" required />
-              <input id="peerUrlInput" class="input-ctrl" type="url" placeholder="http://100.x.y.z:17831" required />
-              <button class="btn btn-primary btn-sm" type="submit">Add Peer</button>
-            </form>
           </div>
 
           <div class="card">

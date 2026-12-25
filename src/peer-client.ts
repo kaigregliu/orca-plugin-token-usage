@@ -15,6 +15,10 @@ import type {
 } from './types.ts'
 
 export const MAX_PEER_RESPONSE_BYTES = 8 * 1024 * 1024 // 8 MiB
+export const DEFAULT_PEER_PULL_TIMEOUT_MS = 10_000
+export const DEFAULT_PEER_TEST_TIMEOUT_MS = 6_000
+export const PEER_TOKEN_MISMATCH_ERROR =
+  'Unauthorized (401) — Token mismatch. Paste the exact same Shared Bearer Token on both machines.'
 
 const VALID_PROVIDERS = new Set<ProviderId>([
   'antigravity',
@@ -316,6 +320,11 @@ async function fetchJsonWithTimeout(
       }
     }
     return { status: res.status, body }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(`Request timed out after ${timeoutMs}ms`)
+    }
+    throw err
   } finally {
     clearTimeout(timer)
   }
@@ -345,12 +354,12 @@ export async function testPeerConnection(options: {
     const { status, body } = await fetchJsonWithTimeout(
       `${baseUrl}/v1/meta`,
       options.token.trim(),
-      options.timeoutMs ?? 4000,
+      options.timeoutMs ?? DEFAULT_PEER_TEST_TIMEOUT_MS,
       options.maxBytes ?? MAX_PEER_RESPONSE_BYTES
     )
     const latencyMs = Date.now() - start
     if (status === 401) {
-      return { ok: false, latencyMs, error: 'Unauthorized (401): check shared Bearer token' }
+      return { ok: false, latencyMs, error: PEER_TOKEN_MISMATCH_ERROR }
     }
     if (status === 503) {
       return { ok: false, latencyMs, error: 'Peer server has no Bearer token configured (503)' }
@@ -401,7 +410,7 @@ export async function pullRemotePeers(options: {
   fromMs?: number
   toMs?: number
 }): Promise<PeerSyncResult> {
-  const timeoutMs = options.timeoutMs ?? 4000
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PEER_PULL_TIMEOUT_MS
   const maxBytes = options.maxBytes ?? MAX_PEER_RESPONSE_BYTES
   const results = await Promise.all(
     options.peers.map(async (peer): Promise<{
@@ -489,7 +498,7 @@ export async function pullRemotePeers(options: {
               ...peerMetaFields(cached),
               status: cached ? 'offline' : 'error',
               lastSyncedAt: cached?.lastSyncedAt ?? null,
-              error: 'Unauthorized (401)'
+              error: PEER_TOKEN_MISMATCH_ERROR
             },
             snapshot: cached
           }

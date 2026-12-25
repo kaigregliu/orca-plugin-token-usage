@@ -52,6 +52,14 @@ export declare function savePeerServerWithOptionalToken<TRes = unknown>(options:
   lastGeneratedToken: string
 }): Promise<{ savedToken: boolean; serverRes: TRes }>
 
+export declare const PEER_TOKEN_MISMATCH_MESSAGE: string
+
+export declare function isUnauthorizedPeerError(error?: string | null): boolean
+
+export declare function formatPeerErrorReason(error?: string | null): string
+
+export declare function formatPeerErrorBadge(error?: string | null): string
+
 export interface PeerAddFeedback {
   variant: 'success' | 'warning' | 'error'
   peerId: string | null
