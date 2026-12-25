@@ -18,6 +18,7 @@ import {
   type CachedPeerSnapshot,
   type PeerStorageAdapter,
   discoverPairedOrcaPeers,
+  filterUnaddedDiscoveredPeers,
   isValidHttpBaseUrl,
   normalizePeerBaseUrl,
   pullRemotePeers,
@@ -856,7 +857,16 @@ function registerHandlers(rt: WorkerRuntime): void {
     }),
 
     handleStrict('peer.discoverOrca', async () => {
-      return discoverPairedOrcaPeers(rt.settings.peerServerPort || 17831)
+      const discovered = await discoverPairedOrcaPeers(rt.settings.peerServerPort || 17831)
+      const { unadded, alreadyAddedCount } = filterUnaddedDiscoveredPeers(
+        discovered.peers,
+        rt.settings.remotePeers
+      )
+      return {
+        peers: unadded,
+        alreadyConfiguredCount: alreadyAddedCount,
+        ...(discovered.warning ? { warning: discovered.warning } : {})
+      }
     })
   )
 

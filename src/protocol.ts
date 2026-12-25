@@ -2,9 +2,9 @@ import type {
   CustomSourcePath,
   DashboardQuery,
   DashboardSnapshot,
-  DiscoveredOrcaPeer,
   ExportResult,
   LocalProviderId,
+  PeerDiscoveryResult,
   PeerServerStatus,
   PeerStatus,
   PricingTable,
@@ -81,7 +81,7 @@ declare module 'orca' {
     }
     'peer.discoverOrca': {
       input: undefined
-      output: { peers: DiscoveredOrcaPeer[]; warning?: string }
+      output: PeerDiscoveryResult
     }
   }
 

@@ -6,6 +6,7 @@ import { assertStrictJson } from '../json.ts'
 import {
   type CachedPeerSnapshot,
   discoverPairedOrcaPeers,
+  filterUnaddedDiscoveredPeers,
   isSafeWindowsBatchPath,
   parseOrcaEnvironmentsJson,
   pullRemotePeers,
@@ -53,7 +54,7 @@ describe('Peer HTTP server & client', () => {
         machineId: 'mac-mini-01',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.2',
+        version: '0.1.3',
         providers: ['antigravity', 'codex'],
         lastScanAt: 1798114000000
       }),
@@ -432,6 +433,14 @@ describe('Peer HTTP server & client', () => {
     assert.deepEqual(failed.peers, [])
     assert.ok(failed.warning?.includes('orca environment list --json'))
     assertStrictJson(failed, 'discoverPairedOrcaPeers.failure')
+
+    // Backend filterUnaddedDiscoveredPeers matches trailing slashes, case, and hostname:port
+    const filtered = filterUnaddedDiscoveredPeers(res.peers, [
+      { baseUrl: '  HTTP://100.113.22.38:17831///  ' }
+    ])
+    assert.equal(filtered.unadded.length, 0)
+    assert.equal(filtered.alreadyAddedCount, 1)
+    assertStrictJson(filtered, 'filterUnaddedDiscoveredPeers.backend')
   })
 
   test('detectSuggestedBindHosts prioritizes Tailscale CGNAT, then physical LAN, skips fake-IP/loopback, and appends 0.0.0.0 and 127.0.0.1', () => {

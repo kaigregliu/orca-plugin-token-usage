@@ -78,6 +78,7 @@ describe('Token Usage Orca Worker integration', () => {
       assert.equal(snap.localMachine.alias, 'Test Rig')
       assert.equal(snap.kpis.totalTokens, 25000)
       assert.equal(snap.projects[0]?.projectName, 'token-usage-repo')
+      assert.equal(snap.dailyHeatmap.length, 365)
 
       // Status bar updated
       assert.ok(host.callsOf('statusBar.update').length >= 1)

@@ -1,8 +1,14 @@
 import {
+  HEATMAP_LAYOUT,
   buildPeerAddFeedback,
   computeHeatmapMonthLabels,
+  computeHeatmapSvgSize,
+  computeVisibleHeatmapWeeks,
+  filterUnaddedDiscoveredPeers,
+  formatDiscoveryToastMessage,
   formatSuggestedHostLabel,
-  savePeerServerWithOptionalToken
+  savePeerServerWithOptionalToken,
+  sliceHeatmapCellsToWeeks
 } from './panel-helpers.js'
 
 const state = {
@@ -21,6 +27,8 @@ const state = {
   lastAddedPeerId: null,
   scrollToAddedPeerId: null,
   discoveredPeers: [],
+  heatmapVisibleWeeks: null,
+  heatmapResizeRaf: null,
   dirtyServerForm: false,
   dirtyPricingTable: false,
   toastTimer: null
@@ -232,32 +240,35 @@ function renderKpis(snap) {
 }
 
 function renderHeatmap(snap) {
-  const cells = snap.dailyHeatmap || []
+  const allCells = snap.dailyHeatmap || []
   const container = $('heatmapContainer')
   const tooltip = $('heatmapTooltip')
 
-  if (cells.length === 0) {
+  if (allCells.length === 0) {
+    $('heatmapMeta').textContent = '0 active days'
     container.innerHTML = '<div class="empty-state">No activity recorded yet.</div>'
     return
   }
 
-  const cellSize = 11
-  const gap = 3
-  const step = cellSize + gap
-  const leftPad = 24
-  const rightPad = 14
-  const topPad = 14
+  const measuredWidth = container.clientWidth
+  const visibleWeeks =
+    measuredWidth > 0
+      ? computeVisibleHeatmapWeeks(measuredWidth)
+      : (state.heatmapVisibleWeeks ?? HEATMAP_LAYOUT.minWeeks)
+  state.heatmapVisibleWeeks = visibleWeeks
+
+  const cells = sliceHeatmapCellsToWeeks(allCells, visibleWeeks)
+  const { cellSize, radius, leftPad, topPad } = HEATMAP_LAYOUT
 
   // Pad start to align first cell on its UTC day-of-week row (0=Sun..6=Sat)
   const firstDow = new Date(`${cells[0].day}T00:00:00Z`).getUTCDay()
   const totalSlots = firstDow + cells.length
   const cols = Math.ceil(totalSlots / 7)
-  const width = leftPad + cols * step + rightPad
-  const height = topPad + 7 * step + 4
+  const { width, height, step } = computeHeatmapSvgSize(cols)
 
   const monthLabels = computeHeatmapMonthLabels(cells, 3).map((m) => {
     const x = leftPad + m.col * step
-    return `<text x="${x}" y="10" font-size="9" fill="var(--tu-muted-fg, var(--orca-muted-foreground, #a1a1aa))">${escapeHtml(m.label)}</text>`
+    return `<text x="${x}" y="11" font-size="10" fill="var(--tu-muted-fg, var(--orca-muted-foreground, #a1a1aa))">${escapeHtml(m.label)}</text>`
   })
 
   const rects = []
@@ -270,7 +281,7 @@ function renderHeatmap(snap) {
 
     const fill = `var(--tu-heat-${cell.level})`
     rects.push(
-      `<rect class="heatmap-cell" data-idx="${idx}" x="${x}" y="${y}" width="${cellSize}" height="${cellSize}" rx="2" fill="${fill}" />`
+      `<rect class="heatmap-cell" data-idx="${idx}" x="${x}" y="${y}" width="${cellSize}" height="${cellSize}" rx="${radius}" ry="${radius}" fill="${fill}" />`
     )
   })
 
@@ -281,7 +292,7 @@ function renderHeatmap(snap) {
   ]
     .map(
       (d) =>
-        `<text x="4" y="${topPad + d.row * step + 9}" font-size="9" fill="var(--orca-muted-foreground, #a1a1aa)">${d.label}</text>`
+        `<text x="3" y="${topPad + d.row * step + cellSize - 2}" font-size="10" fill="var(--tu-muted-fg, var(--orca-muted-foreground, #a1a1aa))">${d.label}</text>`
     )
     .join('')
 
@@ -289,19 +300,21 @@ function renderHeatmap(snap) {
   $('heatmapMeta').textContent = `${activeCount} active day${activeCount === 1 ? '' : 's'} · last ${cells.length}d`
 
   container.innerHTML = `
-    <svg class="heatmap-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Daily token usage heatmap">
-      ${monthLabels.join('')}
-      ${dayLabels}
-      ${rects.join('')}
-    </svg>
-    <div class="heatmap-legend">
-      <span>Less</span>
-      <span class="heatmap-swatch" style="background:var(--tu-heat-0)"></span>
-      <span class="heatmap-swatch" style="background:var(--tu-heat-1)"></span>
-      <span class="heatmap-swatch" style="background:var(--tu-heat-2)"></span>
-      <span class="heatmap-swatch" style="background:var(--tu-heat-3)"></span>
-      <span class="heatmap-swatch" style="background:var(--tu-heat-4)"></span>
-      <span>More</span>
+    <div class="heatmap-stage" style="width:${width}px">
+      <svg class="heatmap-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="width:${width}px;height:${height}px" role="img" aria-label="Daily token usage heatmap">
+        ${monthLabels.join('')}
+        ${dayLabels}
+        ${rects.join('')}
+      </svg>
+      <div class="heatmap-legend">
+        <span>Less</span>
+        <span class="heatmap-swatch" style="background:var(--tu-heat-0)"></span>
+        <span class="heatmap-swatch" style="background:var(--tu-heat-1)"></span>
+        <span class="heatmap-swatch" style="background:var(--tu-heat-2)"></span>
+        <span class="heatmap-swatch" style="background:var(--tu-heat-3)"></span>
+        <span class="heatmap-swatch" style="background:var(--tu-heat-4)"></span>
+        <span>More</span>
+      </div>
     </div>
   `
 
@@ -548,6 +561,7 @@ function renderPeerAddFeedbackBanner() {
 }
 
 function renderSourcesAndPeers(snap, options = {}) {
+  if (!snap) return
   const preserveInputs = Boolean(options.preserveInputs)
   // WSL toggle (only on Windows)
   const wslRow = $('wslRow')
@@ -678,13 +692,20 @@ function renderSourcesAndPeers(snap, options = {}) {
   $('secretsUnavailableWarn').classList.toggle('hidden', snap.secretsProtection !== 'unavailable')
   $('btnCopyGeneratedToken').classList.toggle('hidden', !state.lastGeneratedToken)
 
-  // Discovered Orca peers
+  // Discovered Orca peers (always filtered against currently configured remote peers)
+  const remoteConfigs = snap.settings.remotePeers || []
+  const { unadded: visibleDiscoveredPeers } = filterUnaddedDiscoveredPeers(
+    state.discoveredPeers,
+    remoteConfigs
+  )
+  state.discoveredPeers = visibleDiscoveredPeers
   const discBox = $('discoveredPeersBox')
-  if (state.discoveredPeers.length === 0) {
+  if (visibleDiscoveredPeers.length === 0) {
     discBox.classList.add('hidden')
+    discBox.innerHTML = ''
   } else {
     discBox.classList.remove('hidden')
-    discBox.innerHTML = state.discoveredPeers
+    discBox.innerHTML = visibleDiscoveredPeers
       .map(
         (d) => `<div class="row-between source-item">
           <div style="min-width:0;flex:1">
@@ -702,7 +723,6 @@ function renderSourcesAndPeers(snap, options = {}) {
 
   // Remote peers list
   const peers = snap.peers || []
-  const remoteConfigs = snap.settings.remotePeers || []
   const statusById = new Map(peers.map((p) => [p.id, p]))
   const remoteListEl = $('remotePeersList')
   remoteListEl.innerHTML =
@@ -810,6 +830,40 @@ function switchTab(tab) {
   $('viewOverview').classList.toggle('hidden', tab !== 'overview')
   $('viewSources').classList.toggle('hidden', tab !== 'sources')
   $('filterBar').classList.toggle('hidden', tab !== 'overview')
+  if (tab === 'overview' && state.snapshot) {
+    scheduleHeatmapResizeCheck()
+  }
+}
+
+function scheduleHeatmapResizeCheck() {
+  if (state.heatmapResizeRaf !== null) {
+    cancelAnimationFrame(state.heatmapResizeRaf)
+  }
+  state.heatmapResizeRaf = requestAnimationFrame(() => {
+    state.heatmapResizeRaf = null
+    if (!state.snapshot || state.tab !== 'overview') return
+    const container = $('heatmapContainer')
+    if (!container || container.clientWidth <= 0) return
+    const nextWeeks = computeVisibleHeatmapWeeks(container.clientWidth)
+    if (nextWeeks !== state.heatmapVisibleWeeks) {
+      state.heatmapVisibleWeeks = nextWeeks
+      renderHeatmap(state.snapshot)
+    }
+  })
+}
+
+function initHeatmapResizeObserver() {
+  const container = $('heatmapContainer')
+  if (!container || typeof ResizeObserver !== 'function') return
+  const observer = new ResizeObserver((entries) => {
+    const width = entries[0]?.contentRect?.width ?? container.clientWidth
+    if (!width || width <= 0) return
+    const nextWeeks = computeVisibleHeatmapWeeks(width)
+    if (nextWeeks !== state.heatmapVisibleWeeks) {
+      scheduleHeatmapResizeCheck()
+    }
+  })
+  observer.observe(container)
 }
 
 async function handleExport(format) {
@@ -1033,15 +1087,21 @@ function wireEvents() {
   $('btnDiscoverPeers').addEventListener('click', async () => {
     try {
       const res = await orca.plugin.request('peer.discoverOrca')
-      state.discoveredPeers = res.peers || []
-      renderSourcesAndPeers(state.snapshot)
-      if (res.warning) {
-        showToast(res.warning, true)
-      } else if (state.discoveredPeers.length === 0) {
-        showToast('No paired Orca environments found')
-      } else {
-        showToast(`Discovered ${state.discoveredPeers.length} paired Orca server(s)`)
-      }
+      const configured = state.snapshot?.settings?.remotePeers || []
+      const { unadded, alreadyAddedCount: panelFilteredCount } = filterUnaddedDiscoveredPeers(
+        res.peers || [],
+        configured
+      )
+      const totalAlreadyAdded =
+        (Number(res.alreadyConfiguredCount) || 0) + panelFilteredCount
+      state.discoveredPeers = unadded
+      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
+      const toast = formatDiscoveryToastMessage(
+        unadded.length,
+        totalAlreadyAdded,
+        res.warning
+      )
+      showToast(toast.message, toast.isError)
     } catch (err) {
       showToast(`Discovery failed: ${err?.message || err}`, true)
     }
@@ -1084,10 +1144,11 @@ function wireEvents() {
     const next = [...(state.snapshot.settings.remotePeers || []), newPeer]
     try {
       const saveRes = await orca.plugin.request('peer.saveRemotes', { peers: next })
-      if (fromDiscovered) {
-        state.discoveredPeers = state.discoveredPeers.filter(
-          (p) => p.suggestedBaseUrl.replace(/\/+$/, '') !== cleanUrl
-        )
+      if (fromDiscovered || state.discoveredPeers.length > 0) {
+        state.discoveredPeers = filterUnaddedDiscoveredPeers(
+          state.discoveredPeers,
+          next
+        ).unadded
       }
       await fetchDashboard(false)
       const savedPeers = state.snapshot?.settings?.remotePeers || []
@@ -1273,5 +1334,6 @@ function initOrcaBridge() {
 }
 
 wireEvents()
+initHeatmapResizeObserver()
 initOrcaBridge()
 void fetchDashboard(false)

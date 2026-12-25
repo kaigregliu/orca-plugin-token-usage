@@ -40,7 +40,8 @@ import type {
   UsageOrigin
 } from './types.ts'
 
-export const PLUGIN_VERSION = '0.1.2'
+export const PLUGIN_VERSION = '0.1.3'
+export const HEATMAP_DAYS = 365
 
 export const PROVIDER_LABELS: Record<ProviderId, string> = {
   antigravity: 'Antigravity',
@@ -614,8 +615,8 @@ export function buildDashboardSnapshot(options: {
   kpis.cacheHitRate =
     turnGranularityInputTotal > 0 ? turnGranularityCacheRead / turnGranularityInputTotal : 0
 
-  // Build 90-day daily heatmap (respecting machine/origin/subagent filters)
-  const dailyHeatmap = buildDailyHeatmap(heatmapSourceBuckets, options.pricing, nowMs, 91)
+  // Build 365-day daily heatmap (respecting machine/origin/subagent filters)
+  const dailyHeatmap = buildDailyHeatmap(heatmapSourceBuckets, options.pricing, nowMs, HEATMAP_DAYS)
 
   // Materialize providers
   const providers: ProviderBreakdownRow[] = [...providerMap.values()]

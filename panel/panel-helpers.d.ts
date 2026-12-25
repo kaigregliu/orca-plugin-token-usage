@@ -1,5 +1,34 @@
 export declare const MONTH_NAMES: readonly string[]
 
+export interface HeatmapLayoutConfig {
+  readonly cellSize: number
+  readonly gap: number
+  readonly radius: number
+  readonly leftPad: number
+  readonly rightPad: number
+  readonly topPad: number
+  readonly bottomPad: number
+  readonly minWeeks: number
+  readonly maxWeeks: number
+}
+
+export declare const HEATMAP_LAYOUT: HeatmapLayoutConfig
+
+export declare function computeHeatmapSvgSize(
+  cols: number,
+  options?: Partial<HeatmapLayoutConfig>
+): { width: number; height: number; step: number }
+
+export declare function computeVisibleHeatmapWeeks(
+  containerWidth: number,
+  options?: Partial<HeatmapLayoutConfig>
+): number
+
+export declare function sliceHeatmapCellsToWeeks<T extends { day: string }>(
+  cells: ReadonlyArray<T>,
+  visibleWeeks: number
+): T[]
+
 export interface HeatmapMonthLabel {
   col: number
   label: string
@@ -42,3 +71,24 @@ export declare function buildPeerAddFeedback(
   }>,
   savedRemotePeers?: ReadonlyArray<{ id?: string }>
 ): PeerAddFeedback
+
+export interface PeerUrlMatchKeys {
+  normalizedBaseUrl: string
+  origin: string | null
+  hostPort: string | null
+}
+
+export declare function extractPeerUrlMatchKeys(raw: string): PeerUrlMatchKeys
+
+export declare function filterUnaddedDiscoveredPeers<
+  T extends { suggestedBaseUrl?: string; baseUrl?: string }
+>(
+  discovered: ReadonlyArray<T>,
+  configured: ReadonlyArray<{ baseUrl?: string }>
+): { unadded: T[]; alreadyAddedCount: number }
+
+export declare function formatDiscoveryToastMessage(
+  unaddedCount: number,
+  alreadyAddedCount: number,
+  warning?: string
+): { message: string; isError: boolean }

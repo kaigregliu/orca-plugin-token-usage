@@ -13,8 +13,80 @@ export const MONTH_NAMES = [
   'Dec'
 ]
 
+export const HEATMAP_LAYOUT = Object.freeze({
+  cellSize: 11,
+  gap: 3,
+  radius: 2.5,
+  leftPad: 22,
+  rightPad: 14,
+  topPad: 16,
+  bottomPad: 4,
+  minWeeks: 13,
+  maxWeeks: 53
+})
+
 /**
- * Computes non-overlapping month header labels for the 91-day UTC activity heatmap.
+ * Computes exact fixed pixel dimensions for a heatmap SVG with `cols` week columns.
+ */
+export function computeHeatmapSvgSize(cols, options = {}) {
+  const cellSize = options.cellSize ?? HEATMAP_LAYOUT.cellSize
+  const gap = options.gap ?? HEATMAP_LAYOUT.gap
+  const leftPad = options.leftPad ?? HEATMAP_LAYOUT.leftPad
+  const rightPad = options.rightPad ?? HEATMAP_LAYOUT.rightPad
+  const topPad = options.topPad ?? HEATMAP_LAYOUT.topPad
+  const bottomPad = options.bottomPad ?? HEATMAP_LAYOUT.bottomPad
+  const step = cellSize + gap
+  const safeCols = Math.max(1, Math.floor(Number(cols) || 1))
+  const width = leftPad + safeCols * step - gap + rightPad
+  const height = topPad + 7 * step - gap + bottomPad
+  return { width, height, step }
+}
+
+/**
+ * Calculates how many fixed-size week columns fit cleanly inside `containerWidth` pixels,
+ * clamped to [minWeeks, maxWeeks]. Falls back to `minWeeks` when unmeasured.
+ */
+export function computeVisibleHeatmapWeeks(containerWidth, options = {}) {
+  const cellSize = options.cellSize ?? HEATMAP_LAYOUT.cellSize
+  const gap = options.gap ?? HEATMAP_LAYOUT.gap
+  const leftPad = options.leftPad ?? HEATMAP_LAYOUT.leftPad
+  const rightPad = options.rightPad ?? HEATMAP_LAYOUT.rightPad
+  const minWeeks = options.minWeeks ?? HEATMAP_LAYOUT.minWeeks
+  const maxWeeks = options.maxWeeks ?? HEATMAP_LAYOUT.maxWeeks
+  const step = cellSize + gap
+
+  const numericWidth = Number(containerWidth)
+  if (!Number.isFinite(numericWidth) || numericWidth <= 0) {
+    return minWeeks
+  }
+
+  const fitCols = Math.floor((numericWidth - leftPad - rightPad + gap) / step)
+  return Math.max(minWeeks, Math.min(maxWeeks, fitCols))
+}
+
+/**
+ * Slices a chronological UTC daily cell array to the trailing `visibleWeeks` columns,
+ * right-aligned to the final cell so the rendered grid spans at most `visibleWeeks` columns
+ * and begins on a Sunday whenever enough history is present.
+ */
+export function sliceHeatmapCellsToWeeks(cells, visibleWeeks) {
+  if (!Array.isArray(cells) || cells.length === 0) return []
+  const weeks = Math.max(1, Math.floor(Number(visibleWeeks) || HEATMAP_LAYOUT.minWeeks))
+  const lastCell = cells[cells.length - 1]
+  const parsedDow =
+    lastCell && typeof lastCell.day === 'string'
+      ? new Date(`${lastCell.day}T00:00:00Z`).getUTCDay()
+      : 6
+  const lastDow = Number.isInteger(parsedDow) && parsedDow >= 0 && parsedDow <= 6 ? parsedDow : 6
+  const targetDays = (weeks - 1) * 7 + (lastDow + 1)
+  if (targetDays >= cells.length) {
+    return cells.slice()
+  }
+  return cells.slice(cells.length - targetDays)
+}
+
+/**
+ * Computes non-overlapping month header labels for the UTC activity heatmap.
  * Enforces at least `minColGap` week columns between adjacent rendered labels.
  * If the leading partial-month label falls within `< minColGap` columns of the next month,
  * the leading partial-month label is omitted so labels never collide (e.g. "SepOct").
@@ -168,5 +240,113 @@ export function buildPeerAddFeedback(addedPeer, peerStatuses, savedRemotePeers) 
     peerId: st?.id || peerId || null,
     title: `Added "${name}" — Currently unreachable`,
     detail: resolvedUrl ? `${resolvedUrl} · ${reason}` : reason
+  }
+}
+
+export function extractPeerUrlMatchKeys(raw) {
+  const cleaned = String(raw || '').trim().replace(/\/+$/, '')
+  if (!cleaned) {
+    return { normalizedBaseUrl: '', origin: null, hostPort: null }
+  }
+  try {
+    const u = new URL(cleaned)
+    const pathname = u.pathname.replace(/\/+$/, '')
+    const origin = u.origin.toLowerCase()
+    const hostname = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    const port =
+      u.port ||
+      (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '')
+    return {
+      normalizedBaseUrl: `${origin}${pathname}`,
+      origin,
+      hostPort: hostname ? `${hostname}:${port}` : null
+    }
+  } catch {
+    return {
+      normalizedBaseUrl: cleaned.toLowerCase(),
+      origin: null,
+      hostPort: null
+    }
+  }
+}
+
+/**
+ * Filters out discovered paired Orca peers that are already present in configured remote peers,
+ * normalizing case, whitespace, trailing slashes, origin, and hostname:port.
+ */
+export function filterUnaddedDiscoveredPeers(discovered, configured) {
+  const baseUrls = new Set()
+  const origins = new Set()
+  const hostPorts = new Set()
+
+  if (Array.isArray(configured)) {
+    for (const peer of configured) {
+      if (!peer || typeof peer.baseUrl !== 'string') continue
+      const keys = extractPeerUrlMatchKeys(peer.baseUrl)
+      if (keys.normalizedBaseUrl) baseUrls.add(keys.normalizedBaseUrl)
+      if (keys.origin) origins.add(keys.origin)
+      if (keys.hostPort) hostPorts.add(keys.hostPort)
+    }
+  }
+
+  const unadded = []
+  let alreadyAddedCount = 0
+
+  if (Array.isArray(discovered)) {
+    for (const item of discovered) {
+      const rawUrl =
+        item && typeof item.suggestedBaseUrl === 'string'
+          ? item.suggestedBaseUrl
+          : item && typeof item.baseUrl === 'string'
+            ? item.baseUrl
+            : ''
+      if (!rawUrl) continue
+      const keys = extractPeerUrlMatchKeys(rawUrl)
+      const isConfigured =
+        (keys.normalizedBaseUrl !== '' && baseUrls.has(keys.normalizedBaseUrl)) ||
+        (keys.origin !== null && origins.has(keys.origin)) ||
+        (keys.hostPort !== null && hostPorts.has(keys.hostPort))
+      if (isConfigured) {
+        alreadyAddedCount++
+      } else {
+        unadded.push(item)
+      }
+    }
+  }
+
+  return { unadded, alreadyAddedCount }
+}
+
+/**
+ * Builds the toast status message shown after running Discover Paired Orca.
+ */
+export function formatDiscoveryToastMessage(unaddedCount, alreadyAddedCount, warning) {
+  if (warning) {
+    return { message: String(warning), isError: true }
+  }
+  const added = Math.max(0, Math.floor(Number(alreadyAddedCount) || 0))
+  const fresh = Math.max(0, Math.floor(Number(unaddedCount) || 0))
+
+  if (fresh === 0 && added > 0) {
+    return {
+      message: `All paired Orca servers are already added (${added} configured)`,
+      isError: false
+    }
+  }
+  if (fresh === 0) {
+    return {
+      message: 'No paired Orca environments found',
+      isError: false
+    }
+  }
+  if (added > 0) {
+    return {
+      message: `Found ${fresh} new paired Orca server${fresh === 1 ? '' : 's'} (${added} already added)`,
+      isError: false
+    }
+  }
+  return {
+    message: `Discovered ${fresh} paired Orca server${fresh === 1 ? '' : 's'}`,
+    isError: false
   }
 }

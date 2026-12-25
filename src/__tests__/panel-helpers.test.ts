@@ -1,12 +1,19 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  HEATMAP_LAYOUT,
   buildPeerAddFeedback,
   computeHeatmapMonthLabels,
+  computeHeatmapSvgSize,
+  computeVisibleHeatmapWeeks,
+  filterUnaddedDiscoveredPeers,
+  formatDiscoveryToastMessage,
   formatSuggestedHostLabel,
-  savePeerServerWithOptionalToken
+  savePeerServerWithOptionalToken,
+  sliceHeatmapCellsToWeeks
 } from '../../panel/panel-helpers.js'
-import { PLUGIN_VERSION } from '../aggregator.ts'
+import { HEATMAP_DAYS, PLUGIN_VERSION, buildDashboardSnapshot } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
+import { cloneDefaultPricing } from '../pricing.ts'
 import * as workerMain from '../worker.ts'
 
 function buildDaysWindow(endIsoDay: string, daysCount: number): { day: string }[] {
@@ -151,10 +158,257 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
       assert.deepEqual(rpcOrder, ['peer.updateServer'])
 
       // Verify plugin version bump
-      assert.equal(PLUGIN_VERSION, '0.1.2')
+      assert.equal(PLUGIN_VERSION, '0.1.3')
     } finally {
       await worker.deactivate()
     }
+  })
+
+  test('buildDashboardSnapshot generates 365 trailing UTC dailyHeatmap cells with strict JSON compliance', () => {
+    const nowMs = Date.parse('2026-12-25T15:30:00Z')
+    const snap = buildDashboardSnapshot({
+      query: { range: '30d', machineId: 'all', origin: 'all', includeSubagents: true },
+      localMachine: {
+        machineId: 'win-1',
+        alias: 'Win',
+        platform: 'win32',
+        isLocal: true,
+        status: 'online',
+        lastSyncedAt: nowMs
+      },
+      machineBuckets: [
+        {
+          machine: {
+            machineId: 'win-1',
+            alias: 'Win',
+            platform: 'win32',
+            isLocal: true,
+            status: 'online',
+            lastSyncedAt: nowMs
+          },
+          buckets: [
+            {
+              day: '2025-12-26',
+              hour: 9,
+              provider: 'codex',
+              model: 'gpt-5',
+              origin: 'orca',
+              env: 'native',
+              isSubagent: false,
+              projectName: 'repo-a',
+              granularity: 'turn',
+              inputTokens: 1000,
+              cacheReadTokens: 500,
+              cacheWriteTokens: 0,
+              outputTokens: 200,
+              reasoningTokens: 0,
+              turns: 2,
+              sessionIds: ['s-old'],
+              firstTimestampMs: Date.parse('2025-12-26T09:00:00Z'),
+              lastTimestampMs: Date.parse('2025-12-26T09:05:00Z')
+            },
+            {
+              day: '2026-12-25',
+              hour: 12,
+              provider: 'antigravity',
+              model: 'gemini-4-neon',
+              origin: 'orca',
+              env: 'native',
+              isSubagent: false,
+              projectName: 'repo-a',
+              granularity: 'turn',
+              inputTokens: 10000,
+              cacheReadTokens: 20000,
+              cacheWriteTokens: 0,
+              outputTokens: 3000,
+              reasoningTokens: 1000,
+              turns: 4,
+              sessionIds: ['s-today'],
+              firstTimestampMs: Date.parse('2026-12-25T12:00:00Z'),
+              lastTimestampMs: Date.parse('2026-12-25T12:10:00Z')
+            }
+          ]
+        }
+      ],
+      sources: [],
+      peerServer: {
+        enabled: false,
+        running: false,
+        host: '127.0.0.1',
+        port: 17831,
+        hasToken: false,
+        state: 'stopped',
+        suggestedHosts: ['0.0.0.0', '127.0.0.1']
+      },
+      peers: [],
+      pricing: cloneDefaultPricing(),
+      settings: {
+        machineAlias: 'Win',
+        enableAntigravity: true,
+        enableCodex: true,
+        enableKimi: true,
+        enableClaude: true,
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 120,
+        customPaths: [],
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeers: []
+      },
+      lastScanAt: nowMs,
+      secretsProtection: 'os-keyring',
+      isWindows: true,
+      nowMs
+    })
+
+    assertStrictJson(snap, 'dashboardSnapshot.365dHeatmap')
+    assert.equal(HEATMAP_DAYS, 365)
+    assert.equal(snap.dailyHeatmap.length, 365)
+    assert.equal(snap.dailyHeatmap[0]!.day, '2025-12-26')
+    assert.equal(snap.dailyHeatmap[364]!.day, '2026-12-25')
+    assert.equal(snap.dailyHeatmap[0]!.totalTokens, 1700)
+    assert.ok(snap.dailyHeatmap[0]!.level >= 1)
+    assert.equal(snap.dailyHeatmap[364]!.totalTokens, 34000)
+    assert.equal(snap.dailyHeatmap[364]!.level, 4)
+  })
+
+  test('computeVisibleHeatmapWeeks, sliceHeatmapCellsToWeeks, and month-label anti-collision work across 13w, 26w, 52w, and 53w', () => {
+    // Unmeasured / tiny width floors to minWeeks (13)
+    assert.equal(computeVisibleHeatmapWeeks(0), HEATMAP_LAYOUT.minWeeks)
+    assert.equal(computeVisibleHeatmapWeeks(-50), HEATMAP_LAYOUT.minWeeks)
+    assert.equal(computeVisibleHeatmapWeeks(150), HEATMAP_LAYOUT.minWeeks)
+
+    // Narrow sidebar (~270px inner width -> ~16w), medium (~400px -> ~26w), wide (~800px+ -> 52-53w)
+    const narrowWeeks = computeVisibleHeatmapWeeks(270)
+    assert.ok(narrowWeeks >= 14 && narrowWeeks <= 20, `Expected narrowWeeks 14..20, got ${narrowWeeks}`)
+    assert.ok(computeHeatmapSvgSize(narrowWeeks).width <= 270)
+
+    const mediumWeeks = computeVisibleHeatmapWeeks(400)
+    assert.ok(mediumWeeks >= 24 && mediumWeeks <= 28, `Expected mediumWeeks 24..28, got ${mediumWeeks}`)
+    assert.ok(computeHeatmapSvgSize(mediumWeeks).width <= 400)
+
+    const wideWeeks = computeVisibleHeatmapWeeks(820)
+    assert.equal(wideWeeks, HEATMAP_LAYOUT.maxWeeks)
+    assert.ok(computeHeatmapSvgSize(wideWeeks).width <= 820)
+
+    // Very wide container caps cleanly at maxWeeks (53)
+    assert.equal(computeVisibleHeatmapWeeks(2000), HEATMAP_LAYOUT.maxWeeks)
+
+    // Verify slicing & month-label anti-collision across 13w, 26w, 52w, and 53w on a 365-day array
+    const fullYear = buildDaysWindow('2026-12-25', 365)
+    for (const targetWeeks of [13, 26, 52, 53]) {
+      const sliced = sliceHeatmapCellsToWeeks(fullYear, targetWeeks)
+      assert.ok(sliced.length > 0 && sliced.length <= 365)
+      assert.equal(sliced[sliced.length - 1]!.day, '2026-12-25')
+
+      const firstDow = new Date(`${sliced[0]!.day}T00:00:00Z`).getUTCDay()
+      const cols = Math.ceil((firstDow + sliced.length) / 7)
+      assert.equal(cols, targetWeeks, `Expected exact ${targetWeeks} columns`)
+
+      const labels = computeHeatmapMonthLabels(sliced, 3)
+      assert.ok(labels.length >= 2)
+      for (let i = 1; i < labels.length; i++) {
+        assert.ok(
+          labels[i]!.col - labels[i - 1]!.col >= 3,
+          `Month label collision at ${targetWeeks}w: ${labels[i - 1]!.label}@${labels[i - 1]!.col} vs ${labels[i]!.label}@${labels[i]!.col}`
+        )
+      }
+    }
+
+    // Exhaustive check across 365 end dates for 13w, 26w, and 52w slices
+    const yearStart = Date.parse('2026-01-01T00:00:00Z')
+    for (let offset = 0; offset < 365; offset += 7) {
+      const endIso = new Date(yearStart + offset * 86_400_000).toISOString().slice(0, 10)
+      const full = buildDaysWindow(endIso, 365)
+      for (const weeks of [13, 26, 52]) {
+        const sliced = sliceHeatmapCellsToWeeks(full, weeks)
+        const firstDow = new Date(`${sliced[0]!.day}T00:00:00Z`).getUTCDay()
+        assert.equal(Math.ceil((firstDow + sliced.length) / 7), weeks)
+        const labels = computeHeatmapMonthLabels(sliced, 3)
+        for (let i = 1; i < labels.length; i++) {
+          assert.ok(labels[i]!.col - labels[i - 1]!.col >= 3)
+        }
+      }
+    }
+  })
+
+  test('filterUnaddedDiscoveredPeers normalizes URLs, filters already-added peers, and formats discovery toasts', () => {
+    const discovered = [
+      {
+        environmentId: 'env-1',
+        name: 'mac-mini',
+        hostPlatform: 'darwin',
+        suggestedBaseUrl: 'http://100.113.22.38:17831',
+        sourceEndpoint: 'ws://100.113.22.38:6768'
+      },
+      {
+        environmentId: 'env-2',
+        name: 'linux-box',
+        hostPlatform: 'linux',
+        suggestedBaseUrl: 'HTTP://LINUX-BOX.LOCAL:17831///',
+        sourceEndpoint: 'ws://linux-box.local:6768'
+      },
+      {
+        environmentId: 'env-3',
+        name: 'studio-mac',
+        hostPlatform: 'darwin',
+        suggestedBaseUrl: 'http://100.113.22.99:17831',
+        sourceEndpoint: 'ws://100.113.22.99:6768'
+      },
+      {
+        environmentId: 'env-4',
+        name: 'mac-mini-alt-port',
+        hostPlatform: 'darwin',
+        suggestedBaseUrl: 'http://100.113.22.38:17832',
+        sourceEndpoint: 'ws://100.113.22.38:6768'
+      }
+    ]
+
+    const configured = [
+      { id: 'p1', name: 'Mac Mini', baseUrl: '  HTTP://100.113.22.38:17831/  ', enabled: true },
+      { id: 'p2', name: 'Linux', baseUrl: 'https://linux-box.local:17831', enabled: false }
+    ]
+
+    const res = filterUnaddedDiscoveredPeers(discovered, configured)
+    assert.equal(res.alreadyAddedCount, 2)
+    assert.deepEqual(
+      res.unadded.map((d) => d.name),
+      ['studio-mac', 'mac-mini-alt-port']
+    )
+
+    // All already added case
+    const allAdded = filterUnaddedDiscoveredPeers([discovered[0]!], configured)
+    assert.equal(allAdded.unadded.length, 0)
+    assert.equal(allAdded.alreadyAddedCount, 1)
+
+    // Toast messages
+    assert.deepEqual(formatDiscoveryToastMessage(0, 1), {
+      message: 'All paired Orca servers are already added (1 configured)',
+      isError: false
+    })
+    assert.deepEqual(formatDiscoveryToastMessage(1, 1), {
+      message: 'Found 1 new paired Orca server (1 already added)',
+      isError: false
+    })
+    assert.deepEqual(formatDiscoveryToastMessage(2, 1), {
+      message: 'Found 2 new paired Orca servers (1 already added)',
+      isError: false
+    })
+    assert.deepEqual(formatDiscoveryToastMessage(0, 0), {
+      message: 'No paired Orca environments found',
+      isError: false
+    })
+    assert.deepEqual(formatDiscoveryToastMessage(2, 0), {
+      message: 'Discovered 2 paired Orca servers',
+      isError: false
+    })
+    assert.deepEqual(formatDiscoveryToastMessage(0, 0, 'CLI unavailable'), {
+      message: 'CLI unavailable',
+      isError: true
+    })
   })
 
   test('buildPeerAddFeedback classifies online, unreachable/error, offline, and rejected peer adds clearly', () => {
