@@ -432,7 +432,7 @@ describe('Token Usage Orca Worker integration', () => {
         machineId: 'mac-mini-sync-test',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.5',
+        version: '0.1.6',
         providers: ['codex'],
         lastScanAt: nowMs
       }),
@@ -565,7 +565,7 @@ describe('Token Usage Orca Worker integration', () => {
         machineId: 'win-13600kf-test',
         alias: '13600KF',
         platform: 'win32',
-        version: '0.1.5',
+        version: '0.1.6',
         providers: ['antigravity'],
         lastScanAt: nowMs
       }),
@@ -666,5 +666,45 @@ describe('Token Usage Orca Worker integration', () => {
       await worker.deactivate()
       await peerServer.stop()
     }
+  })
+
+  test('deactivate finishes cleanly within shutdown budget even while PeerHttpServer is listening', async () => {
+    const host = mockHost({
+      capabilities: [
+        'workspace:read',
+        'agent:read',
+        'history:read',
+        'storage:own',
+        'settings:own',
+        'secrets:own'
+      ],
+      settings: {
+        enableAntigravity: false,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        enableWslScan: false,
+        peerServerEnabled: true,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 0
+      },
+      secrets: {
+        peerAuthToken: 'shutdown-budget-token'
+      },
+      responses: {
+        'secrets.protection': { status: 'os-keyring' },
+        'statusBar.update': { ok: true },
+        'project.list': { projects: [], truncated: false },
+        'workspace.list': { workspaces: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false }
+      }
+    })
+
+    const worker = await mountWorker(workerMain, { host })
+    const startMs = Date.now()
+    await worker.deactivate()
+    const elapsedMs = Date.now() - startMs
+    assert.ok(elapsedMs < 1500, `Expected deactivate() < 1500ms, got ${elapsedMs}ms`)
+    assert.deepEqual(worker.refusals, [])
   })
 })

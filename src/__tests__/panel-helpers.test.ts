@@ -170,7 +170,7 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
       assert.deepEqual(rpcOrder, ['peer.updateServer'])
 
       // Verify plugin version bump
-      assert.equal(PLUGIN_VERSION, '0.1.5')
+      assert.equal(PLUGIN_VERSION, '0.1.6')
     } finally {
       await worker.deactivate()
     }

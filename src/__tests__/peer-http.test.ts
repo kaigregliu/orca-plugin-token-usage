@@ -57,7 +57,7 @@ describe('Peer HTTP server & client', () => {
         machineId: 'mac-mini-01',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.5',
+        version: '0.1.6',
         providers: ['antigravity', 'codex'],
         lastScanAt: 1798114000000
       }),

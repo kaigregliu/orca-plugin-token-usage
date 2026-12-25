@@ -275,16 +275,31 @@ export class PeerHttpServer {
     })
   }
 
-  async stop(): Promise<void> {
+  async stop(timeoutMs = 1500): Promise<void> {
     const srv = this.server
     this.server = null
     this.state = 'stopped'
     this.lastError = undefined
     if (!srv) return
     await new Promise<void>((resolve) => {
-      srv.close(() => resolve())
-      if (typeof srv.closeAllConnections === 'function') {
-        srv.closeAllConnections()
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(finish, timeoutMs)
+      if (typeof timer.unref === 'function') {
+        timer.unref()
+      }
+      try {
+        srv.close(finish)
+        if (typeof srv.closeAllConnections === 'function') {
+          srv.closeAllConnections()
+        }
+      } catch {
+        finish()
       }
     })
   }

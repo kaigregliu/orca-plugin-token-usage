@@ -110,6 +110,56 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
     assert.ok(found.some((d) => d.provider === 'claude' && d.path === '/Users/kai/.claude/projects'))
   })
 
+  test('discovers custom ORCA_USER_DATA_PATH profile agy-sessions without duplicating default root', () => {
+    const existing = new Set([
+      'D:\\orca-profiles\\canary\\agy-sessions',
+      'D:\\orca-profiles\\canary\\agy-sessions\\prof1111',
+      'D:\\orca-profiles\\canary\\agy-sessions\\prof1111\\conversations',
+      'C:\\Users\\alice\\AppData\\Roaming\\orca\\agy-sessions',
+      'C:\\Users\\alice\\AppData\\Roaming\\orca\\agy-sessions\\def22222',
+      'C:\\Users\\alice\\AppData\\Roaming\\orca\\agy-sessions\\def22222\\conversations'
+    ])
+    const dirs: Record<string, string[]> = {
+      'D:\\orca-profiles\\canary\\agy-sessions': ['prof1111'],
+      'C:\\Users\\alice\\AppData\\Roaming\\orca\\agy-sessions': ['def22222']
+    }
+
+    const found = discoverLocalPaths({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: {
+        APPDATA: 'C:\\Users\\alice\\AppData\\Roaming',
+        ORCA_USER_DATA_PATH: 'D:\\orca-profiles\\canary'
+      },
+      enableWsl: false,
+      existsSync: (p) => existing.has(p),
+      isDirectory: (p) => existing.has(p),
+      readdirSync: (p) => dirs[p] ?? []
+    })
+
+    const orcaAgy = found.filter((d) => d.provider === 'antigravity' && d.origin === 'orca')
+    assert.equal(orcaAgy.length, 2)
+    assert.equal(orcaAgy[0]!.path, 'D:\\orca-profiles\\canary\\agy-sessions\\prof1111')
+    assert.equal(orcaAgy[1]!.path, 'C:\\Users\\alice\\AppData\\Roaming\\orca\\agy-sessions\\def22222')
+
+    // When ORCA_USER_DATA_PATH equals the default profile dir, it must not emit duplicate roots
+    const deduped = discoverLocalPaths({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\alice',
+      env: {
+        APPDATA: 'C:\\Users\\alice\\AppData\\Roaming',
+        ORCA_USER_DATA_PATH: 'C:\\Users\\alice\\AppData\\Roaming\\orca'
+      },
+      enableWsl: false,
+      existsSync: (p) => existing.has(p),
+      isDirectory: (p) => existing.has(p),
+      readdirSync: (p) => dirs[p] ?? []
+    })
+    const dedupedOrcaAgy = deduped.filter((d) => d.provider === 'antigravity' && d.origin === 'orca')
+    assert.equal(dedupedOrcaAgy.length, 1)
+    assert.equal(dedupedOrcaAgy[0]!.path, 'C:\\Users\\alice\\AppData\\Roaming\\orca\\agy-sessions\\def22222')
+  })
+
   test('enriches local buckets with Orca project/branch/origin and adds non-overlapping fallback summary records', () => {
     const enrichment: OrcaEnrichmentData = {
       workspacesById: new Map([

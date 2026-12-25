@@ -132,46 +132,75 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     })
   }
 
-  // 1. Antigravity: Orca internal agy-sessions/<hash>
-  let orcaAgyRoot: string | null = null
+  // 1. Antigravity: Orca internal agy-sessions/<hash> (custom ORCA_USER_DATA_PATH profile + OS default)
+  const orcaAgyRoots: string[] = []
+  const addOrcaAgyRoot = (root: string): void => {
+    const norm = normalizePathKey(root, platform)
+    if (!orcaAgyRoots.some((r) => normalizePathKey(r, platform) === norm)) {
+      orcaAgyRoots.push(root)
+    }
+  }
+
+  if (env.ORCA_USER_DATA_PATH && env.ORCA_USER_DATA_PATH.trim()) {
+    const customUserData = expandLeadingTilde(env.ORCA_USER_DATA_PATH, homeDir, platform)
+    addOrcaAgyRoot(joinForPlatform(platform, customUserData, 'agy-sessions'))
+  }
+
   if (platform === 'win32') {
     const appData = env.APPDATA || joinForPlatform(platform, homeDir, 'AppData', 'Roaming')
-    orcaAgyRoot = joinForPlatform(platform, appData, 'orca', 'agy-sessions')
+    addOrcaAgyRoot(joinForPlatform(platform, appData, 'orca', 'agy-sessions'))
   } else if (platform === 'darwin') {
-    orcaAgyRoot = joinForPlatform(
-      platform,
-      homeDir,
-      'Library',
-      'Application Support',
-      'orca',
-      'agy-sessions'
+    addOrcaAgyRoot(
+      joinForPlatform(
+        platform,
+        homeDir,
+        'Library',
+        'Application Support',
+        'orca',
+        'agy-sessions'
+      )
     )
   } else {
     const xdgConfig = env.XDG_CONFIG_HOME || joinForPlatform(platform, homeDir, '.config')
-    orcaAgyRoot = joinForPlatform(platform, xdgConfig, 'orca', 'agy-sessions')
+    addOrcaAgyRoot(joinForPlatform(platform, xdgConfig, 'orca', 'agy-sessions'))
   }
 
-  if (orcaAgyRoot && existsSync(orcaAgyRoot)) {
-    const hashes = readdirSync(orcaAgyRoot)
-    let addedAny = false
-    for (const h of hashes) {
-      const hashDir = joinForPlatform(platform, orcaAgyRoot, h)
-      if (!isDirectory(hashDir)) continue
-      const convDir = joinForPlatform(platform, hashDir, 'conversations')
-      if (existsSync(convDir) || existsSync(joinForPlatform(platform, hashDir, 'conversation_summaries.db'))) {
+  for (const orcaAgyRoot of orcaAgyRoots) {
+    if (existsSync(orcaAgyRoot)) {
+      const hashes = readdirSync(orcaAgyRoot)
+      let addedAny = false
+      for (const h of hashes) {
+        const hashDir = joinForPlatform(platform, orcaAgyRoot, h)
+        if (!isDirectory(hashDir)) continue
+        const convDir = joinForPlatform(platform, hashDir, 'conversations')
+        if (
+          existsSync(convDir) ||
+          existsSync(joinForPlatform(platform, hashDir, 'conversation_summaries.db'))
+        ) {
+          pushPath({
+            provider: 'antigravity',
+            path: hashDir,
+            label: `Orca Antigravity (${h.slice(0, 8)})`,
+            origin: 'orca',
+            env: 'native',
+            custom: false,
+            exists: true
+          })
+          addedAny = true
+        }
+      }
+      if (!addedAny) {
         pushPath({
           provider: 'antigravity',
-          path: hashDir,
-          label: `Orca Antigravity (${h.slice(0, 8)})`,
+          path: orcaAgyRoot,
+          label: 'Orca Antigravity',
           origin: 'orca',
           env: 'native',
           custom: false,
           exists: true
         })
-        addedAny = true
       }
-    }
-    if (!addedAny) {
+    } else if (orcaAgyRoots.length === 1 || orcaAgyRoot === orcaAgyRoots[orcaAgyRoots.length - 1]) {
       pushPath({
         provider: 'antigravity',
         path: orcaAgyRoot,
@@ -179,19 +208,9 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
         origin: 'orca',
         env: 'native',
         custom: false,
-        exists: true
+        exists: false
       })
     }
-  } else if (orcaAgyRoot) {
-    pushPath({
-      provider: 'antigravity',
-      path: orcaAgyRoot,
-      label: 'Orca Antigravity',
-      origin: 'orca',
-      env: 'native',
-      custom: false,
-      exists: false
-    })
   }
 
   // Antigravity External IDE & CLI

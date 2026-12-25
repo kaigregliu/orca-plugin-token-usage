@@ -88,6 +88,28 @@ interface WorkerRuntime {
 
 let activeRuntime: WorkerRuntime | null = null
 
+function safeLog(orca: OrcaWorkerApi, message: string): void {
+  try {
+    orca.log(message)
+  } catch {
+    // Host may be unavailable during shutdown
+  }
+}
+
+function safePostUsageUpdated(
+  orca: OrcaWorkerApi,
+  payload: { lastScanAt: number; todayTokens: number; todayCostUsd: number }
+): void {
+  try {
+    orca.panels.post(
+      'usage.updated',
+      toStrictJson(payload) as { lastScanAt: number; todayTokens: number; todayCostUsd: number }
+    )
+  } catch {
+    // Host may be unavailable during shutdown
+  }
+}
+
 function parseJsonArray<T>(raw: unknown, validator: (item: unknown) => T | null): T[] {
   if (typeof raw !== 'string' || !raw.trim()) return []
   try {
@@ -677,14 +699,11 @@ async function refreshRemotePeersOnly(
   if (rt.disposed) return rt.peerStatuses
 
   const { todayTokens, todayCostUsd } = await updateStatusBar(rt)
-  rt.orca.panels.post(
-    'usage.updated',
-    toStrictJson({
-      lastScanAt: rt.lastScanAt ?? Date.now(),
-      todayTokens,
-      todayCostUsd
-    }) as { lastScanAt: number; todayTokens: number; todayCostUsd: number }
-  )
+  safePostUsageUpdated(rt.orca, {
+    lastScanAt: rt.lastScanAt ?? Date.now(),
+    todayTokens,
+    todayCostUsd
+  })
   return rt.peerStatuses
 }
 
@@ -747,18 +766,18 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
 
     if (rt.disposed || runGeneration !== rt.scanGeneration) return
     const { todayTokens, todayCostUsd } = await updateStatusBar(rt)
-    rt.orca.panels.post(
-      'usage.updated',
-      toStrictJson({
-        lastScanAt: rt.lastScanAt ?? Date.now(),
-        todayTokens,
-        todayCostUsd
-      }) as { lastScanAt: number; todayTokens: number; todayCostUsd: number }
-    )
+    safePostUsageUpdated(rt.orca, {
+      lastScanAt: rt.lastScanAt ?? Date.now(),
+      todayTokens,
+      todayCostUsd
+    })
   } catch (err) {
-    rt.orca.log(
-      `[refresh] Scan failed: ${err instanceof Error ? err.message : String(err)}`
-    )
+    if (!rt.disposed) {
+      safeLog(
+        rt.orca,
+        `[refresh] Scan failed: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
   }
 }
 
@@ -1167,7 +1186,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         })
       }
     },
-    (msg) => orca.log(msg)
+    (msg) => safeLog(orca, msg)
   )
 
   activeRuntime = rt
