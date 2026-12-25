@@ -56,8 +56,6 @@ export const minimaxAdapter: UsageAdapter = {
     const warnings: string[] = []
     const seenSessionIds = new Set<string>()
     const platform = ctx.platform as NodeJS.Platform
-    const skipOpenCode = Boolean(ctx.hasActiveOpenCodeDb)
-    const auxFingerprint = `skipOpenCode=${skipOpenCode ? 1 : 0}`
 
     const candidatesByCanon = new Map<
       string,
@@ -108,6 +106,10 @@ export const minimaxAdapter: UsageAdapter = {
       } catch {
         continue
       }
+      const skipOpenCode = ctx.activeOpenCodeEnvs
+        ? ctx.activeOpenCodeEnvs.has(src.env)
+        : Boolean(ctx.hasActiveOpenCodeDb)
+      const auxFingerprint = `skipOpenCode=${skipOpenCode ? 1 : 0}`
       const { walMtimeMs, walSize } = readWalStats(dbPath)
       const cacheKey = `minimax::${canon}`
       activeFileKeys.push(cacheKey)

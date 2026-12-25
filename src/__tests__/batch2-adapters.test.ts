@@ -826,4 +826,131 @@ describe('Batch 2 harness adapters (Kimi Code v2, DeepSeek Harness, Cline family
     assertStrictJson(scanOut, 'batch2.runLocalScan')
     assert.equal(scanOut.sources.length, LOCAL_PROVIDER_IDS.length + 1)
   })
+
+  test('review regression checks: Cline task_metadata.json model_usage, official env overrides, and per-env MiniMax OpenCode dedup', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-review-reg-'))
+    try {
+      // 1. Cline task_metadata.json supplies model when ui_messages.json & taskHistory.json omit it
+      const clineRoot = path.join(tmpRoot, 'cline')
+      const taskDir = path.join(clineRoot, 'tasks', 'task-meta-1')
+      fs.mkdirSync(taskDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(taskDir, 'task_metadata.json'),
+        JSON.stringify({
+          model_usage: [
+            { ts: 1798120000000, model_id: 'claude-sonnet-4', model_provider_id: 'anthropic' },
+            { ts: 1798120050000, model_id: 'claude-opus-4', model_provider_id: 'anthropic' }
+          ]
+        }),
+        'utf8'
+      )
+      fs.writeFileSync(
+        path.join(taskDir, 'ui_messages.json'),
+        JSON.stringify([
+          {
+            ts: 1798120010000,
+            say: 'api_req_started',
+            text: JSON.stringify({ tokensIn: 400, tokensOut: 100, cacheReads: 1200 })
+          },
+          {
+            ts: 1798120060000,
+            say: 'api_req_started',
+            text: JSON.stringify({ tokensIn: 600, tokensOut: 200, cacheReads: 2000 })
+          }
+        ]),
+        'utf8'
+      )
+
+      const clineRes = await clineAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [mkSource('cline', clineRoot)],
+        cache: {}
+      })
+      assert.equal(clineRes.records.length, 2)
+      assert.equal(clineRes.records[0]!.model, 'claude-sonnet-4')
+      assert.equal(clineRes.records[1]!.model, 'claude-opus-4')
+
+      // 2. Official env var overrides: GEMINI_CLI_HOME (.gemini/tmp), KIMI_SHARE_DIR, KIMI_CODE_HOME, PI_CODING_AGENT_DIR, CLINE_DIR
+      const envExisting = new Set([
+        '/custom/gemini-home/.gemini/tmp',
+        '/custom/kimi-share/sessions',
+        '/custom/kimi-code/sessions',
+        '/custom/pi-agent/sessions',
+        '/custom/cline-cli/data/tasks'
+      ])
+      const envPaths = discoverLocalPaths({
+        platform: 'linux',
+        homeDir: '/home/dev',
+        env: {
+          GEMINI_CLI_HOME: '/custom/gemini-home',
+          KIMI_SHARE_DIR: '/custom/kimi-share',
+          KIMI_CODE_HOME: '/custom/kimi-code',
+          PI_CODING_AGENT_DIR: '/custom/pi-agent',
+          CLINE_DIR: '/custom/cline-cli'
+        },
+        enableWsl: false,
+        existsSync: (p) => envExisting.has(p),
+        readdirSync: () => [],
+        isDirectory: () => false
+      })
+      assert.ok(
+        envPaths.some((p) => p.provider === 'gemini' && p.path === '/custom/gemini-home/.gemini/tmp' && p.exists)
+      )
+      assert.ok(
+        envPaths.some((p) => p.provider === 'kimi' && p.path === '/custom/kimi-share/sessions' && p.exists)
+      )
+      assert.ok(
+        envPaths.some((p) => p.provider === 'kimi' && p.path === '/custom/kimi-code/sessions' && p.exists)
+      )
+      assert.ok(
+        envPaths.some((p) => p.provider === 'pi' && p.path === '/custom/pi-agent/sessions' && p.exists)
+      )
+      assert.ok(
+        envPaths.some((p) => p.provider === 'cline' && p.path === '/custom/cline-cli/data' && p.exists)
+      )
+
+      // 3. MiniMax per-env activeOpenCodeEnvs: native OpenCode active does NOT suppress wsl:Ubuntu MiniMax
+      const { DatabaseSync } = await import('node:sqlite')
+      const { minimaxAdapter } = await import('../adapters/minimax.ts')
+      const wslMmDir = path.join(tmpRoot, 'wsl-minimax')
+      fs.mkdirSync(wslMmDir, { recursive: true })
+      const db = new DatabaseSync(path.join(wslMmDir, 'sqlite.db'))
+      db.exec(
+        'CREATE TABLE token_usage (id INTEGER PRIMARY KEY, session_id TEXT, turn_id TEXT, framework_type TEXT, model TEXT, ts INTEGER, input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);'
+      )
+      db.prepare('INSERT INTO token_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        1,
+        'mm-wsl-1',
+        'msg-wsl-1',
+        'opencode',
+        'minimax-m2.7',
+        1798120000000,
+        100,
+        50,
+        0,
+        200,
+        0
+      )
+      db.close()
+
+      const wslRes = await minimaxAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [
+          {
+            ...mkSource('minimax', wslMmDir),
+            env: 'wsl:Ubuntu'
+          }
+        ],
+        cache: {},
+        hasActiveOpenCodeDb: true,
+        activeOpenCodeEnvs: new Set(['native'])
+      })
+      assert.equal(wslRes.records.length, 1)
+      assert.equal(wslRes.records[0]!.env, 'wsl:Ubuntu')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

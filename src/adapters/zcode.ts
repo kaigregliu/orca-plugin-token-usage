@@ -45,17 +45,17 @@ export function decomposeZCodeTokens(raw: {
   const computedTotal =
     toNonNegInt(raw.computedTotalTokens) || toNonNegInt(raw.providerTotalTokens)
 
+  const totalMatchesRawSum =
+    computedTotal > 0 && Math.abs(rawInput + rawOutput - computedTotal) <= 2
+
   const inputTokens =
     rawInput >= cacheReadTokens + cacheWriteTokens &&
-    (computedTotal === 0 || rawInput + rawOutput <= computedTotal + 2)
+    (computedTotal === 0 || totalMatchesRawSum)
       ? rawInput - cacheReadTokens - cacheWriteTokens
       : rawInput
 
   const outputTokens =
-    reasoningTokens > 0 &&
-    rawOutput >= reasoningTokens &&
-    computedTotal > 0 &&
-    rawInput + rawOutput <= computedTotal + 2
+    reasoningTokens > 0 && rawOutput >= reasoningTokens && totalMatchesRawSum
       ? rawOutput - reasoningTokens
       : rawOutput
 

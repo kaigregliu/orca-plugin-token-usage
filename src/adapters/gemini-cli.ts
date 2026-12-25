@@ -142,8 +142,8 @@ export function parseGeminiCliSessionFile(options: {
     if (!isModelTurn) continue
 
     const cacheReadTokens = toNonNegInt(tokens.cached)
-    const inputTokens = Math.max(0, rawInput - cacheReadTokens)
-    const outputTokens = rawOutput + toNonNegInt(tokens.tool)
+    const inputTokens = Math.max(0, rawInput - cacheReadTokens) + toNonNegInt(tokens.tool)
+    const outputTokens = rawOutput
     const reasoningTokens = toNonNegInt(tokens.thoughts)
     const cacheWriteTokens = 0
 

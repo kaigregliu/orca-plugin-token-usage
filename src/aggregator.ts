@@ -106,11 +106,19 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     options.discoveredPaths ??
     (await discoverSystemLocalPathsAsync(settings.enableWslScan, settings.customPaths))
 
-  const hasActiveOpenCodeDb =
-    isLocalProviderEnabled('opencode', settings) &&
-    discovered.some(
-      (d) => d.provider === 'opencode' && d.exists && resolveSqliteDbPath(d.path, 'opencode.db') !== null
-    )
+  const activeOpenCodeEnvs = new Set<string>()
+  if (isLocalProviderEnabled('opencode', settings)) {
+    for (const d of discovered) {
+      if (
+        d.provider === 'opencode' &&
+        d.exists &&
+        resolveSqliteDbPath(d.path, 'opencode.db') !== null
+      ) {
+        activeOpenCodeEnvs.add(d.env)
+      }
+    }
+  }
+  const hasActiveOpenCodeDb = activeOpenCodeEnvs.size > 0
 
   const enabledLocalProviders = new Set<LocalProviderId>()
   const sources: SourceStatus[] = []
@@ -137,7 +145,8 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       platform,
       sources: providerPaths,
       cache,
-      hasActiveOpenCodeDb
+      hasActiveOpenCodeDb,
+      activeOpenCodeEnvs
     })
     return {
       enabled: true,

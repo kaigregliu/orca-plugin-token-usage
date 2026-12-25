@@ -136,6 +136,10 @@ export const hermesAdapter: UsageAdapter = {
             const selectParts = [
               colOrNull(uCols, 'u', 'session_id'),
               colOrNull(uCols, 'u', 'model'),
+              colOrNull(uCols, 'u', 'task'),
+              colOrNull(uCols, 'u', 'billing_provider'),
+              colOrNull(uCols, 'u', 'billing_base_url'),
+              colOrNull(uCols, 'u', 'billing_mode'),
               colOrNull(uCols, 'u', 'api_call_count'),
               colOrNull(uCols, 'u', 'input_tokens'),
               colOrNull(uCols, 'u', 'output_tokens'),
@@ -161,6 +165,10 @@ export const hermesAdapter: UsageAdapter = {
             const rows = db.all<{
               session_id?: unknown
               model?: unknown
+              task?: unknown
+              billing_provider?: unknown
+              billing_base_url?: unknown
+              billing_mode?: unknown
               input_tokens?: unknown
               output_tokens?: unknown
               cache_read_tokens?: unknown
@@ -175,16 +183,22 @@ export const hermesAdapter: UsageAdapter = {
               last_activity_at?: unknown
             }>(`SELECT ${selectParts.join(', ')} ${fromClause}`)
 
-            for (const row of rows) {
+            for (let idx = 0; idx < rows.length; idx++) {
+              const row = rows[idx]!
               const sessionId = nonEmptyString(row.session_id)
               if (!sessionId) continue
-              coveredByModelUsage.add(sessionId)
+
+              const task = typeof row.task === 'string' ? row.task.trim() : ''
+              if (task === '') {
+                coveredByModelUsage.add(sessionId)
+              }
 
               const inputTokens = toNonNegInt(row.input_tokens)
-              const outputTokens = toNonNegInt(row.output_tokens)
+              const rawOutput = toNonNegInt(row.output_tokens)
               const cacheReadTokens = toNonNegInt(row.cache_read_tokens)
               const cacheWriteTokens = toNonNegInt(row.cache_write_tokens)
               const reasoningTokens = toNonNegInt(row.reasoning_tokens)
+              const outputTokens = Math.max(0, rawOutput - reasoningTokens)
               if (
                 inputTokens +
                   cacheReadTokens +
@@ -197,6 +211,9 @@ export const hermesAdapter: UsageAdapter = {
               }
 
               const model = nonEmptyString(row.model) ?? 'hermes-unknown'
+              const billingProvider = nonEmptyString(row.billing_provider) ?? ''
+              const billingBaseUrl = nonEmptyString(row.billing_base_url) ?? ''
+              const billingMode = nonEmptyString(row.billing_mode) ?? ''
               const workspacePath = nonEmptyString(row.cwd)
               const timestampMs = parseTimestampMs(
                 row.last_seen ?? row.first_seen ?? row.last_activity_at ?? row.started_at,
@@ -223,12 +240,18 @@ export const hermesAdapter: UsageAdapter = {
                 outputTokens,
                 reasoningTokens,
                 granularity: 'turn',
-                dedupKey: `hermes:${sessionId}:${model}`
+                dedupKey: `hermes:${sessionId}:${model}:${task}:${billingProvider}:${billingBaseUrl}:${billingMode}:${idx}`
               })
             }
           }
 
-          if (hasSessions && (sessionCols.has('input_tokens') || sessionCols.has('output_tokens'))) {
+          if (
+            hasSessions &&
+            (sessionCols.has('input_tokens') ||
+              sessionCols.has('output_tokens') ||
+              sessionCols.has('cache_read_tokens') ||
+              sessionCols.has('cache_write_tokens'))
+          ) {
             const selectParts = [
               colOrNull(sessionCols, 's', 'id'),
               colOrNull(sessionCols, 's', 'model'),
@@ -243,10 +266,16 @@ export const hermesAdapter: UsageAdapter = {
               colOrNull(sessionCols, 's', 'started_at'),
               colOrNull(sessionCols, 's', 'last_activity_at')
             ]
+            const tokenSumTerms = [
+              'input_tokens',
+              'output_tokens',
+              'cache_read_tokens',
+              'cache_write_tokens'
+            ]
+              .filter((c) => sessionCols.has(c))
+              .map((c) => `COALESCE(s.${c}, 0)`)
             const whereClause =
-              sessionCols.has('input_tokens') && sessionCols.has('output_tokens')
-                ? 'WHERE COALESCE(s.input_tokens, 0) + COALESCE(s.output_tokens, 0) > 0'
-                : ''
+              tokenSumTerms.length > 0 ? `WHERE ${tokenSumTerms.join(' + ')} > 0` : ''
             const rows = db.all<{
               id?: unknown
               model?: unknown
@@ -267,10 +296,11 @@ export const hermesAdapter: UsageAdapter = {
               if (!sessionId || coveredByModelUsage.has(sessionId)) continue
 
               const inputTokens = toNonNegInt(row.input_tokens)
-              const outputTokens = toNonNegInt(row.output_tokens)
+              const rawOutput = toNonNegInt(row.output_tokens)
               const cacheReadTokens = toNonNegInt(row.cache_read_tokens)
               const cacheWriteTokens = toNonNegInt(row.cache_write_tokens)
               const reasoningTokens = toNonNegInt(row.reasoning_tokens)
+              const outputTokens = Math.max(0, rawOutput - reasoningTokens)
               if (
                 inputTokens +
                   cacheReadTokens +

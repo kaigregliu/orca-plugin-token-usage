@@ -232,27 +232,33 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(codexSessions)
   })
 
-  // 3. Kimi CLI / Code: ~/.kimi/sessions and ~/.kimi-code/sessions (v2)
-  const kimiSessions = joinForPlatform(platform, homeDir, '.kimi', 'sessions')
+  // 3. Kimi CLI / Code: $KIMI_SHARE_DIR/sessions (~/.kimi/sessions) and $KIMI_CODE_HOME/sessions (~/.kimi-code/sessions)
+  const kimiShareDir = env.KIMI_SHARE_DIR?.trim()
+    ? expandLeadingTilde(env.KIMI_SHARE_DIR, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.kimi')
+  const kimiSessions = joinForPlatform(platform, kimiShareDir, 'sessions')
   pushPath({
     provider: 'kimi',
     path: kimiSessions,
-    label: 'Kimi CLI Sessions',
+    label: env.KIMI_SHARE_DIR?.trim() ? 'Kimi CLI ($KIMI_SHARE_DIR)' : 'Kimi CLI Sessions',
     origin: 'external',
     env: 'native',
     custom: false,
     exists: existsSync(kimiSessions)
   })
-  const kimiCodeSessions = joinForPlatform(platform, homeDir, '.kimi-code', 'sessions')
-  if (existsSync(kimiCodeSessions)) {
+  const kimiCodeHome = env.KIMI_CODE_HOME?.trim()
+    ? expandLeadingTilde(env.KIMI_CODE_HOME, homeDir, platform)
+    : joinForPlatform(platform, homeDir, '.kimi-code')
+  const kimiCodeSessions = joinForPlatform(platform, kimiCodeHome, 'sessions')
+  if (env.KIMI_CODE_HOME?.trim() || existsSync(kimiCodeSessions)) {
     pushPath({
       provider: 'kimi',
       path: kimiCodeSessions,
-      label: 'Kimi Code Sessions',
+      label: env.KIMI_CODE_HOME?.trim() ? 'Kimi Code ($KIMI_CODE_HOME)' : 'Kimi Code Sessions',
       origin: 'external',
       env: 'native',
       custom: false,
-      exists: true
+      exists: existsSync(kimiCodeSessions)
     })
   }
 
@@ -396,11 +402,21 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     exists: existsSync(mimocodeDir)
   })
 
-  // 11. Gemini CLI: $GEMINI_CLI_HOME/tmp or ~/.gemini/tmp
-  const geminiHome = env.GEMINI_CLI_HOME?.trim()
-    ? expandLeadingTilde(env.GEMINI_CLI_HOME, homeDir, platform)
-    : joinForPlatform(platform, homeDir, '.gemini')
-  const geminiTmp = joinForPlatform(platform, geminiHome, 'tmp')
+  // 11. Gemini CLI: $GEMINI_CLI_HOME/.gemini/tmp (per official GEMINI_CLI_HOME semantics) or ~/.gemini/tmp
+  let geminiTmp: string
+  if (env.GEMINI_CLI_HOME?.trim()) {
+    const expanded = expandLeadingTilde(env.GEMINI_CLI_HOME, homeDir, platform).replace(/[\\/]+$/, '')
+    const base = path.posix.basename(expanded.replace(/\\/g, '/')).toLowerCase()
+    if (base === '.gemini') {
+      geminiTmp = joinForPlatform(platform, expanded, 'tmp')
+    } else {
+      const nestedTmp = joinForPlatform(platform, expanded, '.gemini', 'tmp')
+      const directTmp = joinForPlatform(platform, expanded, 'tmp')
+      geminiTmp = !existsSync(nestedTmp) && existsSync(directTmp) ? directTmp : nestedTmp
+    }
+  } else {
+    geminiTmp = joinForPlatform(platform, homeDir, '.gemini', 'tmp')
+  }
   pushPath({
     provider: 'gemini',
     path: geminiTmp,
@@ -507,16 +523,44 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     }
   }
 
-  // 14. Pi / Oh-My-Pi: $PI_CODING_AGENT_SESSION_DIR else ~/.pi/agent/sessions (+ ~/.omp/agent/sessions if exists)
-  const piSessions = env.PI_CODING_AGENT_SESSION_DIR?.trim()
-    ? expandLeadingTilde(env.PI_CODING_AGENT_SESSION_DIR, homeDir, platform)
-    : joinForPlatform(platform, homeDir, '.pi', 'agent', 'sessions')
+  // Standalone Cline CLI (~/.cline/data/tasks or $CLINE_DIR/data/tasks)
+  const clineCliRoot = env.CLINE_DIR?.trim()
+    ? joinForPlatform(platform, expandLeadingTilde(env.CLINE_DIR, homeDir, platform), 'data')
+    : joinForPlatform(platform, homeDir, '.cline', 'data')
+  const clineCliTasks = joinForPlatform(platform, clineCliRoot, 'tasks')
+  if (env.CLINE_DIR?.trim() || existsSync(clineCliTasks)) {
+    pushPath({
+      provider: 'cline',
+      path: clineCliRoot,
+      label: env.CLINE_DIR?.trim() ? 'Cline CLI ($CLINE_DIR)' : 'Cline CLI',
+      origin: 'external',
+      env: 'native',
+      custom: false,
+      exists: existsSync(clineCliTasks)
+    })
+  }
+
+  // 14. Pi / Oh-My-Pi: $PI_CODING_AGENT_SESSION_DIR -> $PI_CODING_AGENT_DIR/sessions -> ~/.pi/agent/sessions (+ ~/.omp/agent/sessions)
+  let piSessions: string
+  let piLabel: string
+  if (env.PI_CODING_AGENT_SESSION_DIR?.trim()) {
+    piSessions = expandLeadingTilde(env.PI_CODING_AGENT_SESSION_DIR, homeDir, platform)
+    piLabel = 'Pi ($PI_CODING_AGENT_SESSION_DIR)'
+  } else if (env.PI_CODING_AGENT_DIR?.trim()) {
+    piSessions = joinForPlatform(
+      platform,
+      expandLeadingTilde(env.PI_CODING_AGENT_DIR, homeDir, platform),
+      'sessions'
+    )
+    piLabel = 'Pi ($PI_CODING_AGENT_DIR)'
+  } else {
+    piSessions = joinForPlatform(platform, homeDir, '.pi', 'agent', 'sessions')
+    piLabel = 'Pi Sessions'
+  }
   pushPath({
     provider: 'pi',
     path: piSessions,
-    label: env.PI_CODING_AGENT_SESSION_DIR?.trim()
-      ? 'Pi ($PI_CODING_AGENT_SESSION_DIR)'
-      : 'Pi Sessions',
+    label: piLabel,
     origin: 'external',
     env: 'native',
     custom: false,

@@ -133,6 +133,49 @@ function walkClineUiMessageFiles(rootPath: string): string[] {
   return out
 }
 
+interface TaskModelUsageEntry {
+  ts: number
+  modelId: string
+}
+
+function loadTaskMetadataModels(taskDir: string): TaskModelUsageEntry[] {
+  const metaPath = path.join(taskDir, 'task_metadata.json')
+  if (!fs.existsSync(metaPath)) return []
+  try {
+    const parsed = asRecord(JSON.parse(fs.readFileSync(metaPath, 'utf8')))
+    if (!parsed || !Array.isArray(parsed.model_usage)) return []
+    const entries: TaskModelUsageEntry[] = []
+    for (const item of parsed.model_usage) {
+      const rec = asRecord(item)
+      if (!rec) continue
+      const modelId = nonEmptyString(rec.model_id) ?? nonEmptyString(rec.modelId)
+      if (!modelId) continue
+      const ts = parseTimestampMs(rec.ts, 0)
+      entries.push({ ts, modelId })
+    }
+    entries.sort((a, b) => a.ts - b.ts)
+    return entries
+  } catch {
+    return []
+  }
+}
+
+function resolveModelFromTaskMetadata(
+  entries: readonly TaskModelUsageEntry[],
+  requestTsMs: number
+): string | undefined {
+  if (entries.length === 0) return undefined
+  let best: string | undefined
+  for (const e of entries) {
+    if (e.ts <= requestTsMs) {
+      best = e.modelId
+    } else {
+      break
+    }
+  }
+  return best ?? entries[entries.length - 1]?.modelId
+}
+
 export function parseClineUiMessagesFile(options: {
   provider: ClineFamilyProvider
   filePath: string
@@ -145,8 +188,10 @@ export function parseClineUiMessagesFile(options: {
 }): { records: UsageRecord[]; taskId: string; warnings: string[] } {
   const warnings: string[] = []
   const records: UsageRecord[] = []
-  const taskId = path.basename(path.dirname(options.filePath)) || 'unknown-task'
+  const taskDir = path.dirname(options.filePath)
+  const taskId = path.basename(taskDir) || 'unknown-task'
   const taskMeta = options.taskHistoryById?.get(taskId)
+  const taskMetadataModels = loadTaskMetadataModels(taskDir)
 
   let rawArr: unknown
   try {
@@ -204,14 +249,15 @@ export function parseClineUiMessagesFile(options: {
       ? Math.max(0, rawTokensIn - cacheReadTokens)
       : rawTokensIn
 
+    const timestampMs = parseTimestampMs(entry.ts ?? taskMeta?.ts, options.fallbackTimestampMs)
     const model =
       nonEmptyString(info.model) ??
       nonEmptyString(info.modelId) ??
+      resolveModelFromTaskMetadata(taskMetadataModels, timestampMs) ??
       taskMeta?.model ??
       `${options.provider}-unknown`
     const workspacePath =
       nonEmptyString(info.workspace) ?? nonEmptyString(info.cwd) ?? taskMeta?.workspacePath
-    const timestampMs = parseTimestampMs(entry.ts ?? taskMeta?.ts, options.fallbackTimestampMs)
     const tsKey =
       typeof entry.ts === 'number' && Number.isFinite(entry.ts)
         ? String(entry.ts)
@@ -316,7 +362,10 @@ export function createClineFamilyAdapter(config: {
           continue
         }
 
-        const auxFingerprint = taskHistory.fingerprint
+        const taskMetaFp = fileStatFingerprint(
+          path.join(path.dirname(filePath), 'task_metadata.json')
+        )
+        const auxFingerprint = `${taskHistory.fingerprint}|${taskMetaFp}`
         const cacheKey = `${provider}::${canon}`
         activeFileKeys.push(cacheKey)
         const cached = ctx.cache[cacheKey]

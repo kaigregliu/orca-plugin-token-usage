@@ -127,12 +127,11 @@ interface LegacySessionMeta {
   parentId?: string
 }
 
-function loadLegacySessionMetaMap(storageDir: string): {
-  byId: Map<string, LegacySessionMeta>
+function fingerprintLegacySessionDir(storageDir: string): {
+  files: string[]
   fingerprint: string
 } {
   const sessionDir = path.join(storageDir, 'session')
-  const byId = new Map<string, LegacySessionMeta>()
   const files = walkJsonFiles(sessionDir)
   let maxMtime = 0
   let totalSize = 0
@@ -141,6 +140,17 @@ function loadLegacySessionMetaMap(storageDir: string): {
       const st = fs.statSync(f)
       if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs
       totalSize += st.size
+    } catch {
+      // Ignore unreadable file stat
+    }
+  }
+  return { files, fingerprint: `${files.length}:${maxMtime}:${totalSize}` }
+}
+
+function loadLegacySessionMetaMap(files: readonly string[]): Map<string, LegacySessionMeta> {
+  const byId = new Map<string, LegacySessionMeta>()
+  for (const f of files) {
+    try {
       const parsed = asRecord(JSON.parse(fs.readFileSync(f, 'utf8')))
       if (!parsed) continue
       const id = nonEmptyString(parsed.id) ?? path.basename(f, '.json')
@@ -152,7 +162,7 @@ function loadLegacySessionMetaMap(storageDir: string): {
       // Ignore malformed legacy session json
     }
   }
-  return { byId, fingerprint: `${files.length}:${maxMtime}:${totalSize}` }
+  return byId
 }
 
 async function readDbMessageIds(dbPath: string): Promise<Set<string>> {
@@ -376,13 +386,13 @@ export function createOpenCodeLikeAdapter(config: {
           : 'no-db'
         const dbCanon = legacy.dbPath ? canonicalizeFilePath(legacy.dbPath, platform) : null
 
-        let sessionMetaLoaded: { byId: Map<string, LegacySessionMeta>; fingerprint: string } | null =
-          null
-        const ensureSessionMeta = () => {
-          if (!sessionMetaLoaded) {
-            sessionMetaLoaded = loadLegacySessionMetaMap(legacy.storageDir)
+        const sessionDirStat = fingerprintLegacySessionDir(legacy.storageDir)
+        let sessionMetaById: Map<string, LegacySessionMeta> | null = null
+        const ensureSessionMetaById = () => {
+          if (!sessionMetaById) {
+            sessionMetaById = loadLegacySessionMetaMap(sessionDirStat.files)
           }
-          return sessionMetaLoaded
+          return sessionMetaById
         }
 
         const ensureDbMessageIds = async (): Promise<Set<string>> => {
@@ -399,8 +409,6 @@ export function createOpenCodeLikeAdapter(config: {
           return ids
         }
 
-        const sessionMeta = ensureSessionMeta()
-
         for (const msgPath of legacy.messageFiles) {
           const canon = canonicalizeFilePath(msgPath, platform)
           if (seenLegacyCanon.has(canon)) continue
@@ -413,7 +421,7 @@ export function createOpenCodeLikeAdapter(config: {
             continue
           }
 
-          const auxFingerprint = `${dbFp}|${sessionMeta.fingerprint}`
+          const auxFingerprint = `${dbFp}|${sessionDirStat.fingerprint}`
           const cacheKey = `${provider}::legacy::${canon}`
           activeFileKeys.push(cacheKey)
           const cached = ctx.cache[cacheKey]
@@ -448,7 +456,7 @@ export function createOpenCodeLikeAdapter(config: {
 
             const sessionId =
               nonEmptyString(parsed.sessionID) ?? path.basename(path.dirname(msgPath))
-            const sMeta = sessionMeta.byId.get(sessionId)
+            const sMeta = ensureSessionMetaById().get(sessionId)
             const rec = parseOpenCodeMessageData({
               provider,
               rawData: parsed,

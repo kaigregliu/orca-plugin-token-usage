@@ -28,6 +28,7 @@ export interface AdapterScanContext {
   sources: DiscoveredSourcePath[]
   cache: FileScanCache
   hasActiveOpenCodeDb?: boolean
+  activeOpenCodeEnvs?: ReadonlySet<string>
 }
 
 export interface AdapterScanResult {

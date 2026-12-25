@@ -426,13 +426,13 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         'glm-4.7',
         1797760010000,
         1797760015000,
-        1000,
+        5000,
         500,
         200,
-        0,
-        4000,
-        5700,
-        5700
+        2000,
+        1000,
+        8700,
+        8700
       )
       db.close()
 
@@ -452,10 +452,13 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
       assert.equal(r1.projectName, 'owner-proj')
       assert.equal(r1.parentSessionId, 'z-parent')
 
+      // Disjoint row: 5000 >= 3000 (cache) and 500 >= 200 (reasoning), yet total is 8700 !== 5500 -> keep disjoint!
       const r2 = res.records.find((r) => r.dedupKey === 'zcode:mu-2')!
-      assert.equal(r2.inputTokens, 1000)
-      assert.equal(r2.cacheReadTokens, 4000)
-      assert.equal(r2.outputTokens, 300) // rawOutput >= reasoning && 1500 <= 5702
+      assert.equal(r2.inputTokens, 5000)
+      assert.equal(r2.cacheReadTokens, 1000)
+      assert.equal(r2.cacheWriteTokens, 2000)
+      assert.equal(r2.outputTokens, 500)
+      assert.equal(r2.reasoningTokens, 200)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
@@ -484,6 +487,10 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         CREATE TABLE session_model_usage (
           session_id TEXT,
           model TEXT,
+          billing_provider TEXT,
+          billing_base_url TEXT,
+          billing_mode TEXT,
+          task TEXT,
           api_call_count INTEGER,
           input_tokens INTEGER,
           output_tokens INTEGER,
@@ -494,7 +501,7 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
           last_seen REAL
         );
       `)
-      // Session 1 has both sessions & session_model_usage rows -> must only come from session_model_usage
+      // Session 1 has both sessions & session_model_usage main (task='') + aux (task='compression') rows
       db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
         'h-s1',
         'glm-5',
@@ -509,9 +516,15 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         0,
         0
       )
-      db.prepare('INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      db.prepare(
+        'INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(
         'h-s1',
         'glm-5',
+        'zhipu',
+        'https://open.bigmodel.cn',
+        'api',
+        '',
         4,
         1200,
         350,
@@ -521,7 +534,25 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         1797760000,
         1797760100
       )
-      // Session 2 only exists in sessions table -> fallback picks it up
+      db.prepare(
+        'INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        'h-s1',
+        'glm-5',
+        'zhipu',
+        'https://open.bigmodel.cn',
+        'api',
+        'compression',
+        1,
+        500,
+        100,
+        0,
+        0,
+        0,
+        1797760110,
+        1797760120
+      )
+      // Session 2 is a gateway session with main usage in sessions AND an aux title_generation row in session_model_usage
       db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
         'h-s2',
         'deepseek-v4',
@@ -536,6 +567,24 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         0,
         50
       )
+      db.prepare(
+        'INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        'h-s2',
+        'deepseek-v4',
+        'deepseek',
+        '',
+        'api',
+        'title_generation',
+        1,
+        120,
+        30,
+        0,
+        0,
+        0,
+        1797760250,
+        1797760260
+      )
       db.close()
 
       const res = await hermesAdapter.scan({
@@ -544,24 +593,29 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
         sources: [mkSource('hermes', tmpRoot)],
         cache: {}
       })
-      assert.equal(res.records.length, 2)
+      // 3 rows from session_model_usage (h-s1 main, h-s1 compression, h-s2 aux) + 1 fallback main row for h-s2
+      assert.equal(res.records.length, 4)
       assert.equal(res.sessionCount, 2)
 
-      const s1 = res.records.find((r) => r.dedupKey === 'hermes:h-s1:glm-5')!
-      assert.equal(s1.inputTokens, 1200)
-      assert.equal(s1.cacheReadTokens, 4000)
-      assert.equal(s1.cacheWriteTokens, 200)
-      assert.equal(s1.outputTokens, 350)
-      assert.equal(s1.reasoningTokens, 150)
-      assert.equal(s1.branch, 'feat/agent')
-      assert.equal(s1.parentSessionId, 'h-parent')
-      assert.equal(s1.granularity, 'turn')
-      assert.equal(s1.timestampMs, 1797760100000)
+      const s1Main = res.records.find((r) => r.sessionId === 'h-s1' && r.inputTokens === 1200)!
+      assert.equal(s1Main.cacheReadTokens, 4000)
+      assert.equal(s1Main.cacheWriteTokens, 200)
+      // Hermes output_tokens (350) is inclusive of reasoning_tokens (150) -> disjoint output = 200
+      assert.equal(s1Main.outputTokens, 200)
+      assert.equal(s1Main.reasoningTokens, 150)
+      assert.equal(s1Main.branch, 'feat/agent')
+      assert.equal(s1Main.parentSessionId, 'h-parent')
+      assert.equal(s1Main.granularity, 'turn')
+      assert.equal(s1Main.timestampMs, 1797760100000)
 
-      const s2 = res.records.find((r) => r.dedupKey === 'hermes:h-s2:deepseek-v4')!
-      assert.equal(s2.inputTokens, 800)
-      assert.equal(s2.outputTokens, 200)
-      assert.equal(s2.projectName, 'hermes-legacy')
+      const s1Comp = res.records.find((r) => r.sessionId === 'h-s1' && r.inputTokens === 500)!
+      assert.equal(s1Comp.outputTokens, 100)
+
+      const s2Main = res.records.find((r) => r.dedupKey === 'hermes:h-s2:deepseek-v4')!
+      assert.equal(s2Main.inputTokens, 800)
+      assert.equal(s2Main.outputTokens, 150) // 200 - 50 reasoning
+      assert.equal(s2Main.reasoningTokens, 50)
+      assert.equal(s2Main.projectName, 'hermes-legacy')
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
@@ -764,10 +818,10 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
       assert.equal(r.provider, 'gemini')
       assert.equal(r.sessionId, 'gem-sess-1')
       assert.equal(r.projectName, 'gemini-demo')
-      assert.equal(r.inputTokens, 3000)
+      assert.equal(r.inputTokens, 3150) // (12000 - 9000 cached) + 150 tool prompt tokens
       assert.equal(r.cacheReadTokens, 9000)
       assert.equal(r.cacheWriteTokens, 0)
-      assert.equal(r.outputTokens, 550)
+      assert.equal(r.outputTokens, 400)
       assert.equal(r.reasoningTokens, 300)
       assert.equal(r.dedupKey, 'gemini:gem-sess-1:g1')
 
