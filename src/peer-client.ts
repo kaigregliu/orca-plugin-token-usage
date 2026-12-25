@@ -107,6 +107,9 @@ export function sanitizeRemoteBucket(raw: unknown): AggregatedBucket | null {
       ? (o.granularity as UsageGranularity)
       : 'turn'
 
+  const branch =
+    typeof o.branch === 'string' && o.branch.trim() ? o.branch.trim() : undefined
+
   return {
     day: o.day,
     hour: o.hour,
@@ -119,7 +122,7 @@ export function sanitizeRemoteBucket(raw: unknown): AggregatedBucket | null {
       typeof o.projectName === 'string' && o.projectName.trim()
         ? o.projectName.trim()
         : 'Unassigned',
-    branch: typeof o.branch === 'string' && o.branch.trim() ? o.branch.trim() : undefined,
+    ...(branch ? { branch } : {}),
     granularity,
     inputTokens: Math.floor(o.inputTokens),
     cacheReadTokens: Math.floor(o.cacheReadTokens),
@@ -303,6 +306,19 @@ export async function testPeerConnection(options: {
   }
 }
 
+function peerMetaFields(cached: CachedPeerSnapshot | null): {
+  machineId?: string
+  alias?: string
+  platform?: string
+} {
+  if (!cached) return {}
+  return {
+    ...(cached.machineId ? { machineId: cached.machineId } : {}),
+    ...(cached.alias ? { alias: cached.alias } : {}),
+    ...(cached.platform ? { platform: cached.platform } : {})
+  }
+}
+
 export async function pullRemotePeers(options: {
   peers: RemotePeerConfig[]
   token: string | null
@@ -338,9 +354,7 @@ export async function pullRemotePeers(options: {
             name: peer.name,
             baseUrl,
             enabled: false,
-            machineId: cached?.machineId,
-            alias: cached?.alias,
-            platform: cached?.platform,
+            ...peerMetaFields(cached),
             status: 'disabled',
             lastSyncedAt: cached?.lastSyncedAt ?? null
           },
@@ -355,9 +369,7 @@ export async function pullRemotePeers(options: {
             name: peer.name,
             baseUrl,
             enabled: true,
-            machineId: cached?.machineId,
-            alias: cached?.alias,
-            platform: cached?.platform,
+            ...peerMetaFields(cached),
             status: 'error',
             lastSyncedAt: cached?.lastSyncedAt ?? null,
             error: 'Invalid peer URL: must use http:// or https://'
@@ -373,9 +385,7 @@ export async function pullRemotePeers(options: {
             name: peer.name,
             baseUrl,
             enabled: true,
-            machineId: cached?.machineId,
-            alias: cached?.alias,
-            platform: cached?.platform,
+            ...peerMetaFields(cached),
             status: cached ? 'offline' : 'error',
             lastSyncedAt: cached?.lastSyncedAt ?? null,
             error: 'Bearer token not set'
@@ -403,9 +413,7 @@ export async function pullRemotePeers(options: {
               name: peer.name,
               baseUrl,
               enabled: true,
-              machineId: cached?.machineId,
-              alias: cached?.alias,
-              platform: cached?.platform,
+              ...peerMetaFields(cached),
               status: cached ? 'offline' : 'error',
               lastSyncedAt: cached?.lastSyncedAt ?? null,
               error: 'Unauthorized (401)'
@@ -424,9 +432,7 @@ export async function pullRemotePeers(options: {
               name: peer.name,
               baseUrl,
               enabled: true,
-              machineId: cached?.machineId,
-              alias: cached?.alias,
-              platform: cached?.platform,
+              ...peerMetaFields(cached),
               status: cached ? 'offline' : 'error',
               lastSyncedAt: cached?.lastSyncedAt ?? null,
               error:
@@ -470,9 +476,7 @@ export async function pullRemotePeers(options: {
             name: peer.name,
             baseUrl,
             enabled: true,
-            machineId: cached?.machineId,
-            alias: cached?.alias,
-            platform: cached?.platform,
+            ...peerMetaFields(cached),
             status: 'offline',
             lastSyncedAt: cached?.lastSyncedAt ?? null,
             error: err instanceof Error ? err.message : String(err)

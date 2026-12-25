@@ -78,7 +78,7 @@ export class PeerHttpServer {
       port: this.server ? this.boundPort : this.config.port,
       hasToken,
       state: this.state,
-      error: this.lastError
+      ...(this.lastError ? { error: this.lastError } : {})
     }
   }
 
