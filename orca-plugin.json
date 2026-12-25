@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "token-usage",
   "name": "Token Usage",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI, Claude Code, WSL, and peer Orca machines.",
   "author": {
     "name": "kaigregliu",

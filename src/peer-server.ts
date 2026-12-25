@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
+import os from 'node:os'
 import type {
   PeerMetaResponse,
   PeerServerStatus,
@@ -31,6 +32,111 @@ export function normalizeBindHost(host: string): string {
 export function isLoopbackHost(host: string): boolean {
   const h = normalizeBindHost(host).toLowerCase()
   return h === '127.0.0.1' || h === 'localhost' || h === '::1'
+}
+
+const VIRTUAL_IFACE_RE =
+  /vmware|vmnet|vethernet|virtualbox|vbox|hyper-v|docker|wsl|br-|bridge|virbr|utun|tun\d|tap\d|meta|clash|mihomo/i
+
+function parseIpv4Octets(address: string): [number, number, number, number] | null {
+  const parts = address.split('.')
+  if (parts.length !== 4) return null
+  const octets: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const n = Number(part)
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null
+    octets.push(n)
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!]
+}
+
+export function isTailscaleIpv4(address: string): boolean {
+  const o = parseIpv4Octets(address)
+  if (!o) return false
+  // Tailscale uses CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+  return o[0] === 100 && o[1] >= 64 && o[1] <= 127
+}
+
+export function isPrivateLanIpv4(address: string): boolean {
+  const o = parseIpv4Octets(address)
+  if (!o) return false
+  if (o[0] === 192 && o[1] === 168) return true
+  if (o[0] === 10) return true
+  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true
+  return false
+}
+
+function classifyBindIpv4(address: string, ifaceName: string): number | null {
+  const o = parseIpv4Octets(address)
+  if (!o) return null
+  // Skip unspecified, loopback, link-local, RFC 2544 benchmark/fake-IP (198.18.0.0/15), multicast/reserved
+  if (o[0] === 0 || o[0] === 127) return null
+  if (o[0] === 169 && o[1] === 254) return null
+  if (o[0] === 198 && (o[1] === 18 || o[1] === 19)) return null
+  if (o[0] >= 224) return null
+
+  if (isTailscaleIpv4(address)) {
+    return /tailscale/i.test(ifaceName) ? 0 : 1
+  }
+  if (isPrivateLanIpv4(address)) {
+    return VIRTUAL_IFACE_RE.test(ifaceName) ? 3 : 2
+  }
+  return VIRTUAL_IFACE_RE.test(ifaceName) ? 5 : 4
+}
+
+/**
+ * Detects local non-loopback IPv4 bind addresses prioritized for multi-machine peer sync:
+ * Tailscale CGNAT (100.64.0.0/10) first, then physical LAN (RFC 1918), then virtual LAN/other,
+ * followed by `0.0.0.0` and `127.0.0.1`. Always returns a strict JSON string array.
+ */
+export function detectSuggestedBindHosts(
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>
+): string[] {
+  let map: NodeJS.Dict<os.NetworkInterfaceInfo[]>
+  try {
+    map = interfaces ?? os.networkInterfaces()
+  } catch {
+    return ['0.0.0.0', '127.0.0.1']
+  }
+
+  const bestRankByIp = new Map<string, { ip: string; rank: number; order: number }>()
+  let order = 0
+
+  for (const [ifaceName, entries] of Object.entries(map)) {
+    if (!Array.isArray(entries)) continue
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue
+      const fam = String(entry.family)
+      if (fam !== 'IPv4' && fam !== '4') continue
+      const ip = typeof entry.address === 'string' ? entry.address.trim() : ''
+      if (!ip) continue
+      const rank = classifyBindIpv4(ip, ifaceName)
+      if (rank === null) continue
+      const existing = bestRankByIp.get(ip)
+      if (!existing || rank < existing.rank) {
+        bestRankByIp.set(ip, { ip, rank, order: existing ? existing.order : order++ })
+      }
+    }
+  }
+
+  const sorted = [...bestRankByIp.values()].sort(
+    (a, b) => a.rank - b.rank || a.order - b.order
+  )
+
+  const out: string[] = []
+  let nonTailscaleCount = 0
+  for (const item of sorted) {
+    if (item.rank <= 1) {
+      out.push(item.ip)
+    } else if (nonTailscaleCount < 3) {
+      out.push(item.ip)
+      nonTailscaleCount++
+    }
+  }
+
+  if (!out.includes('0.0.0.0')) out.push('0.0.0.0')
+  if (!out.includes('127.0.0.1')) out.push('127.0.0.1')
+  return out
 }
 
 function timingSafeTokenEquals(expected: string, provided: string): boolean {
@@ -78,6 +184,7 @@ export class PeerHttpServer {
       port: this.server ? this.boundPort : this.config.port,
       hasToken,
       state: this.state,
+      suggestedHosts: detectSuggestedBindHosts(),
       ...(this.lastError ? { error: this.lastError } : {})
     }
   }

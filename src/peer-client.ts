@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import type {
   AggregatedBucket,
   DiscoveredOrcaPeer,
@@ -541,33 +544,278 @@ export function parseOrcaEnvironmentsJson(
   return peers
 }
 
-export async function discoverPairedOrcaPeers(
-  defaultPeerPort: number = 17831
-): Promise<{ peers: DiscoveredOrcaPeer[]; warning?: string }> {
-  return new Promise((resolve) => {
+export interface OrcaCliResolutionOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  execPath?: string
+  homeDir?: string
+  existsSync?: (filePath: string) => boolean
+}
+
+const ORCA_ENV_LIST_ARGS = ['environment', 'list', '--json'] as const
+const UNSAFE_WIN_CMD_CHARS_RE = /[&|<>^%!"\r\n;]/
+
+function stripOuterQuotes(raw: string): string {
+  const s = raw.trim()
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'"))
+  ) {
+    return s.slice(1, -1).trim()
+  }
+  return s
+}
+
+function getEnvCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  isWin: boolean
+): string | undefined {
+  if (!isWin) return env[key]
+  if (env[key] !== undefined) return env[key]
+  const target = key.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && v !== undefined) return v
+  }
+  return undefined
+}
+
+export function resolveOrcaCliCandidates(
+  options: OrcaCliResolutionOptions = {}
+): string[] {
+  const platform = options.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathMod = isWin ? path.win32 : path.posix
+  const env = options.env ?? process.env
+  const execPath = options.execPath ?? process.execPath
+  const homeDir = options.homeDir ?? os.homedir()
+  const existsSync = options.existsSync ?? ((p: string) => fs.existsSync(p))
+
+  const seen = new Set<string>()
+  const candidates: string[] = []
+
+  const add = (candidate: string, requireExists: boolean): void => {
+    const cleaned = stripOuterQuotes(candidate)
+    if (!cleaned) return
+    const key = isWin ? cleaned.toLowerCase() : cleaned
+    if (seen.has(key)) return
+    if (requireExists) {
+      let ok = false
+      try {
+        ok = existsSync(cleaned)
+      } catch {
+        ok = false
+      }
+      if (!ok) return
+    }
+    seen.add(key)
+    candidates.push(cleaned)
+  }
+
+  const addWithWinSiblingExe = (candidate: string, requireExists: boolean): void => {
+    const cleaned = stripOuterQuotes(candidate)
+    if (!cleaned) return
+    if (isWin && /\.(cmd|bat)$/i.test(cleaned)) {
+      const siblingExe = cleaned.replace(/\.(cmd|bat)$/i, '.exe')
+      add(siblingExe, true)
+    }
+    add(cleaned, requireExists)
+  }
+
+  // 1. Explicit ORCA_CLI_COMMAND override
+  const envCmd = getEnvCaseInsensitive(env, 'ORCA_CLI_COMMAND', isWin)
+  if (envCmd) {
+    const cleaned = stripOuterQuotes(envCmd)
+    const hasSep = cleaned.includes('/') || cleaned.includes('\\')
+    addWithWinSiblingExe(cleaned, hasSep)
+  }
+
+  // 2. PATH entries (prefer .exe over .cmd/.bat on Windows)
+  const rawPath = getEnvCaseInsensitive(env, 'PATH', isWin) ?? ''
+  const pathSep = isWin ? ';' : ':'
+  for (const rawDir of rawPath.split(pathSep)) {
+    const dir = stripOuterQuotes(rawDir)
+    if (!dir) continue
+    if (isWin) {
+      add(pathMod.join(dir, 'orca.exe'), true)
+      add(pathMod.join(dir, 'orca.cmd'), true)
+      add(pathMod.join(dir, 'orca.bat'), true)
+    } else {
+      add(pathMod.join(dir, 'orca'), true)
+    }
+  }
+
+  // 3. Relative to process.execPath (handles Orca desktop app & bundled worker runtimes)
+  if (execPath) {
+    let cur = pathMod.dirname(execPath)
+    for (let depth = 0; depth < 6 && cur; depth++) {
+      if (isWin) {
+        add(pathMod.join(cur, 'resources', 'bin', 'orca.exe'), true)
+        add(pathMod.join(cur, 'resources', 'bin', 'orca.cmd'), true)
+        add(pathMod.join(cur, 'bin', 'orca.exe'), true)
+        add(pathMod.join(cur, 'bin', 'orca.cmd'), true)
+      } else if (platform === 'darwin') {
+        add(pathMod.join(cur, 'Resources', 'bin', 'orca'), true)
+        add(pathMod.join(cur, 'Resources', 'orca'), true)
+        add(pathMod.join(cur, 'resources', 'bin', 'orca'), true)
+        add(pathMod.join(cur, 'bin', 'orca'), true)
+      } else {
+        add(pathMod.join(cur, 'resources', 'bin', 'orca'), true)
+        add(pathMod.join(cur, 'bin', 'orca'), true)
+      }
+      const parent = pathMod.dirname(cur)
+      if (!parent || parent === cur) break
+      cur = parent
+    }
+  }
+
+  // 4. Well-known platform install locations
+  if (isWin) {
+    const localAppData =
+      getEnvCaseInsensitive(env, 'LOCALAPPDATA', true) ||
+      (homeDir ? pathMod.join(homeDir, 'AppData', 'Local') : '')
+    const appData =
+      getEnvCaseInsensitive(env, 'APPDATA', true) ||
+      (homeDir ? pathMod.join(homeDir, 'AppData', 'Roaming') : '')
+    const programFiles = getEnvCaseInsensitive(env, 'ProgramFiles', true)
+    const programFilesX86 = getEnvCaseInsensitive(env, 'ProgramFiles(x86)', true)
+
+    const winDirs = [
+      localAppData ? pathMod.join(localAppData, 'Programs', 'orca', 'resources', 'bin') : '',
+      programFiles ? pathMod.join(programFiles, 'Orca', 'resources', 'bin') : '',
+      programFilesX86 ? pathMod.join(programFilesX86, 'Orca', 'resources', 'bin') : '',
+      appData ? pathMod.join(appData, 'npm') : '',
+      homeDir ? pathMod.join(homeDir, '.local', 'bin') : ''
+    ]
+    for (const dir of winDirs) {
+      if (!dir) continue
+      add(pathMod.join(dir, 'orca.exe'), true)
+      add(pathMod.join(dir, 'orca.cmd'), true)
+    }
+  } else if (platform === 'darwin') {
+    const macCandidates = [
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/Applications/Orca.app/Contents/Resources/orca',
+      homeDir ? pathMod.join(homeDir, 'Applications', 'Orca.app', 'Contents', 'Resources', 'bin', 'orca') : '',
+      homeDir ? pathMod.join(homeDir, 'Applications', 'Orca.app', 'Contents', 'Resources', 'orca') : '',
+      '/opt/homebrew/bin/orca',
+      '/usr/local/bin/orca',
+      homeDir ? pathMod.join(homeDir, '.local', 'bin', 'orca') : ''
+    ]
+    for (const c of macCandidates) {
+      if (c) add(c, true)
+    }
+  } else {
+    const linuxCandidates = [
+      '/usr/local/bin/orca',
+      '/usr/bin/orca',
+      homeDir ? pathMod.join(homeDir, '.local', 'bin', 'orca') : '',
+      '/opt/Orca/resources/bin/orca',
+      '/opt/orca/resources/bin/orca'
+    ]
+    for (const c of linuxCandidates) {
+      if (c) add(c, true)
+    }
+  }
+
+  // 5. Bare OS search-path fallback
+  if (isWin) {
+    add('orca.exe', false)
+    add('orca', false)
+  } else {
+    add('orca', false)
+  }
+
+  return candidates
+}
+
+export function isSafeWindowsBatchPath(candidate: string): boolean {
+  return candidate.length > 0 && !UNSAFE_WIN_CMD_CHARS_RE.test(candidate)
+}
+
+export function runOrcaEnvironmentList(
+  candidate: string,
+  options: {
+    platform?: NodeJS.Platform
+    timeoutMs?: number
+    comspec?: string
+  } = {}
+): Promise<string> {
+  const platform = options.platform ?? process.platform
+  const timeout = options.timeoutMs ?? 6000
+  const isWinBatch = platform === 'win32' && /\.(cmd|bat)$/i.test(candidate)
+
+  if (isWinBatch) {
+    if (!isSafeWindowsBatchPath(candidate)) {
+      return Promise.reject(new Error('Refusing to invoke unsafe Windows batch path'))
+    }
+    const comspec = options.comspec || process.env.ComSpec || 'cmd.exe'
+    // Fixed static CLI arguments only (never user input); /d disables AutoRun and /s strips outer quotes safely.
+    const cmdLine = `""${candidate}" ${ORCA_ENV_LIST_ARGS.join(' ')}"`
+    return new Promise((resolve, reject) => {
+      execFile(
+        comspec,
+        ['/d', '/s', '/c', cmdLine],
+        { timeout, windowsHide: true, windowsVerbatimArguments: true },
+        (err, stdout) => {
+          if (err) reject(err)
+          else resolve(stdout)
+        }
+      )
+    })
+  }
+
+  return new Promise((resolve, reject) => {
     execFile(
-      'orca',
-      ['environment', 'list', '--json'],
-      { timeout: 4000, windowsHide: true },
+      candidate,
+      [...ORCA_ENV_LIST_ARGS],
+      { timeout, windowsHide: true },
       (err, stdout) => {
-        if (err) {
-          resolve({
-            peers: [],
-            warning:
-              'Could not run `orca environment list --json` (CLI unavailable or no paired environments).'
-          })
-          return
-        }
-        try {
-          const peers = parseOrcaEnvironmentsJson(stdout, defaultPeerPort)
-          resolve({ peers })
-        } catch {
-          resolve({
-            peers: [],
-            warning: 'Could not parse output from `orca environment list --json`.'
-          })
-        }
+        if (err) reject(err)
+        else resolve(stdout)
       }
     )
   })
+}
+
+export async function discoverPairedOrcaPeers(
+  defaultPeerPort: number = 17831,
+  options: {
+    candidates?: string[]
+    resolutionOptions?: OrcaCliResolutionOptions
+    runCandidate?: (candidate: string) => Promise<string>
+    timeoutMs?: number
+  } = {}
+): Promise<{ peers: DiscoveredOrcaPeer[]; warning?: string }> {
+  const candidates =
+    options.candidates ?? resolveOrcaCliCandidates(options.resolutionOptions)
+  const runner =
+    options.runCandidate ??
+    ((candidate: string) =>
+      runOrcaEnvironmentList(candidate, { timeoutMs: options.timeoutMs ?? 6000 }))
+
+  let sawParseError = false
+
+  for (const candidate of candidates) {
+    let stdout: string
+    try {
+      stdout = await runner(candidate)
+    } catch {
+      continue
+    }
+
+    try {
+      const peers = parseOrcaEnvironmentsJson(stdout, defaultPeerPort)
+      return { peers }
+    } catch {
+      sawParseError = true
+    }
+  }
+
+  return {
+    peers: [],
+    warning: sawParseError
+      ? 'Could not parse output from `orca environment list --json`.'
+      : 'Could not run `orca environment list --json` (CLI unavailable or no paired environments).'
+  }
 }

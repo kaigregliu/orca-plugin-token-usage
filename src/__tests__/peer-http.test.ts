@@ -1,14 +1,23 @@
 import http from 'node:http'
+import type os from 'node:os'
 import { assert, describe, test } from 'orca/testing'
 import { buildPeerUsageResponse } from '../aggregator.ts'
+import { assertStrictJson } from '../json.ts'
 import {
   type CachedPeerSnapshot,
+  discoverPairedOrcaPeers,
+  isSafeWindowsBatchPath,
   parseOrcaEnvironmentsJson,
   pullRemotePeers,
+  resolveOrcaCliCandidates,
   testPeerConnection,
   validateAndSanitizePeerUsageResponse
 } from '../peer-client.ts'
-import { PeerHttpServer, normalizeBindHost } from '../peer-server.ts'
+import {
+  PeerHttpServer,
+  detectSuggestedBindHosts,
+  normalizeBindHost
+} from '../peer-server.ts'
 import type { AggregatedBucket } from '../types.ts'
 import { deduplicateRemoteMachineBuckets, validateRemotePeer } from '../worker.ts'
 
@@ -44,7 +53,7 @@ describe('Peer HTTP server & client', () => {
         machineId: 'mac-mini-01',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.0',
+        version: '0.1.1',
         providers: ['antigravity', 'codex'],
         lastScanAt: 1798114000000
       }),
@@ -288,8 +297,179 @@ describe('Peer HTTP server & client', () => {
         headers: { Authorization: 'Bearer tok-500' }
       })
       assert.equal(rUsage.status, 500)
+      assertStrictJson(st, 'PeerHttpServer.getStatus')
+      assert.ok(Array.isArray(st.suggestedHosts))
+      assert.ok(st.suggestedHosts.includes('0.0.0.0'))
+      assert.ok(st.suggestedHosts.includes('127.0.0.1'))
     } finally {
       await throwingServer.stop()
     }
+  })
+
+  test('resolveOrcaCliCandidates resolves Windows and macOS install paths and prioritizes ORCA_CLI_COMMAND and .exe over .cmd', () => {
+    const winFiles = new Set([
+      'c:\\users\\alice\\appdata\\local\\programs\\orca\\resources\\bin\\orca.exe',
+      'c:\\users\\alice\\appdata\\local\\programs\\orca\\resources\\bin\\orca.cmd',
+      'c:\\users\\alice\\appdata\\roaming\\npm\\orca.cmd'
+    ])
+    const winCandidates = resolveOrcaCliCandidates({
+      platform: 'win32',
+      env: {
+        ORCA_CLI_COMMAND:
+          'C:\\Users\\Alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.cmd',
+        PATH: 'C:\\Windows\\System32;C:\\Users\\Alice\\AppData\\Roaming\\npm',
+        LOCALAPPDATA: 'C:\\Users\\Alice\\AppData\\Local',
+        APPDATA: 'C:\\Users\\Alice\\AppData\\Roaming'
+      },
+      execPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      homeDir: 'C:\\Users\\Alice',
+      existsSync: (p) => winFiles.has(p.toLowerCase())
+    })
+    // Sibling .exe is prioritized ahead of .cmd even when ORCA_CLI_COMMAND pointed at .cmd
+    assert.equal(
+      winCandidates[0],
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+    )
+    assert.equal(
+      winCandidates[1],
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.cmd'
+    )
+    assert.ok(
+      winCandidates.includes('C:\\Users\\Alice\\AppData\\Roaming\\npm\\orca.cmd')
+    )
+
+    // Even with an empty PATH and unset ORCA_CLI_COMMAND, Windows LOCALAPPDATA install is discovered
+    const winNoPath = resolveOrcaCliCandidates({
+      platform: 'win32',
+      env: { PATH: '', LOCALAPPDATA: 'C:\\Users\\Alice\\AppData\\Local' },
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      homeDir: 'C:\\Users\\Alice',
+      existsSync: (p) => winFiles.has(p.toLowerCase())
+    })
+    assert.equal(
+      winNoPath[0],
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+    )
+
+    // macOS resolution checks app bundle, Homebrew, /usr/local/bin, and ~/.local/bin
+    const macFiles = new Set([
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/opt/homebrew/bin/orca',
+      '/Users/alice/.local/bin/orca'
+    ])
+    const macCandidates = resolveOrcaCliCandidates({
+      platform: 'darwin',
+      env: { PATH: '/usr/bin:/bin' },
+      execPath: '/Applications/Orca.app/Contents/MacOS/Orca',
+      homeDir: '/Users/alice',
+      existsSync: (p) => macFiles.has(p)
+    })
+    assert.equal(
+      macCandidates[0],
+      '/Applications/Orca.app/Contents/Resources/bin/orca'
+    )
+    assert.ok(macCandidates.includes('/opt/homebrew/bin/orca'))
+    assert.ok(macCandidates.includes('/Users/alice/.local/bin/orca'))
+
+    // Safe Windows batch path validation blocks shell metacharacters
+    assert.equal(
+      isSafeWindowsBatchPath('C:\\Program Files\\Orca\\resources\\bin\\orca.cmd'),
+      true
+    )
+    assert.equal(
+      isSafeWindowsBatchPath('C:\\tmp\\orca.cmd & calc.exe'),
+      false
+    )
+    assert.equal(
+      isSafeWindowsBatchPath('C:\\tmp\\orca%PATH%.cmd'),
+      false
+    )
+  })
+
+  test('discoverPairedOrcaPeers falls back across failing candidates and parses paired environments', async () => {
+    const tried: string[] = []
+    const sampleOut = JSON.stringify({
+      id: 'local',
+      ok: true,
+      result: {
+        environments: [
+          {
+            id: 'env-mac',
+            name: 'mac-mini',
+            hostPlatform: 'darwin',
+            preferredEndpointId: 'ws-1',
+            endpoints: [
+              { id: 'ws-1', kind: 'websocket', endpoint: 'ws://100.113.22.38:6768' }
+            ]
+          }
+        ]
+      }
+    })
+
+    const res = await discoverPairedOrcaPeers(17831, {
+      candidates: ['/missing/orca', 'C:\\Program Files\\Orca\\resources\\bin\\orca.exe'],
+      runCandidate: async (candidate) => {
+        tried.push(candidate)
+        if (candidate === '/missing/orca') {
+          throw new Error('ENOENT')
+        }
+        return sampleOut
+      }
+    })
+    assert.deepEqual(tried, ['/missing/orca', 'C:\\Program Files\\Orca\\resources\\bin\\orca.exe'])
+    assert.equal(res.warning, undefined)
+    assert.equal(res.peers.length, 1)
+    assert.equal(res.peers[0]!.name, 'mac-mini')
+    assert.equal(res.peers[0]!.suggestedBaseUrl, 'http://100.113.22.38:17831')
+    assertStrictJson(res, 'discoverPairedOrcaPeers.success')
+
+    const failed = await discoverPairedOrcaPeers(17831, {
+      candidates: ['/missing/orca'],
+      runCandidate: async () => {
+        throw new Error('ENOENT')
+      }
+    })
+    assert.deepEqual(failed.peers, [])
+    assert.ok(failed.warning?.includes('orca environment list --json'))
+    assertStrictJson(failed, 'discoverPairedOrcaPeers.failure')
+  })
+
+  test('detectSuggestedBindHosts prioritizes Tailscale CGNAT, then physical LAN, skips fake-IP/loopback, and appends 0.0.0.0 and 127.0.0.1', () => {
+    const mk = (
+      address: string,
+      opts: { family?: 'IPv4' | 'IPv6'; internal?: boolean } = {}
+    ): os.NetworkInterfaceInfo =>
+      ({
+        address,
+        netmask: '255.255.255.0',
+        family: opts.family ?? 'IPv4',
+        mac: '00:00:00:00:00:00',
+        internal: opts.internal ?? false,
+        cidr: `${address}/24`
+      }) as os.NetworkInterfaceInfo
+
+    const hosts = detectSuggestedBindHosts({
+      Loopback: [mk('127.0.0.1', { internal: true }), mk('::1', { family: 'IPv6', internal: true })],
+      Meta: [mk('198.18.0.0')],
+      'VMware Network Adapter VMnet1': [mk('192.168.71.1')],
+      'vEthernet (Default Switch)': [mk('172.30.48.1')],
+      WLAN: [mk('192.168.14.15'), mk('fe80::1', { family: 'IPv6' })],
+      LinkLocal: [mk('169.254.12.34')],
+      Tailscale: [mk('100.103.38.79')],
+      Ethernet: [mk('10.0.0.25')]
+    })
+
+    assertStrictJson(hosts, 'detectSuggestedBindHosts')
+    // Tailscale CGNAT first, then physical LANs (WLAN + Ethernet), then virtual LAN, then 0.0.0.0 and 127.0.0.1
+    assert.equal(hosts[0], '100.103.38.79')
+    assert.equal(hosts[1], '192.168.14.15')
+    assert.equal(hosts[2], '10.0.0.25')
+    assert.ok(!hosts.includes('198.18.0.0'))
+    assert.ok(!hosts.includes('169.254.12.34'))
+    assert.equal(hosts[hosts.length - 2], '0.0.0.0')
+    assert.equal(hosts[hosts.length - 1], '127.0.0.1')
+
+    // Empty network interfaces still yield 0.0.0.0 and 127.0.0.1
+    assert.deepEqual(detectSuggestedBindHosts({}), ['0.0.0.0', '127.0.0.1'])
   })
 })
