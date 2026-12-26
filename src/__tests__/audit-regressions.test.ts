@@ -1,8 +1,26 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { assert, describe, test } from 'orca/testing'
+import {
+  copyTextToClipboard,
+  createAsyncQueue,
+  createRequestSequencer,
+  reconcileSelectedMachine,
+  savePeerServerWithOptionalToken
+} from '../../panel/panel-helpers.js'
+import { clineAdapter } from '../adapters/cline-family.ts'
+import { dshAdapter } from '../adapters/dsh.ts'
+import {
+  normalizeInclusiveUsage,
+  parseFirstTimestampMs,
+  walkFiles
+} from '../adapters/index.ts'
+import { minimaxAdapter } from '../adapters/minimax.ts'
 import { enrichBucketsWithOrca } from '../adapters/orca-fallback.ts'
+import { decomposeZCodeTokens } from '../adapters/zcode.ts'
+import { runLocalScan } from '../aggregator.ts'
 import { assertStrictJson, toStrictJson } from '../json.ts'
 import { discoverLocalPaths } from '../paths.ts'
 import {
@@ -10,6 +28,7 @@ import {
   parseOrcaEnvironmentsJson,
   resolveOrcaCliCandidates
 } from '../peer-client.ts'
+import { PeerHttpServer } from '../peer-server.ts'
 import { cloneDefaultPricing, resolveModelPricing, sanitizePricingTable } from '../pricing.ts'
 import { decodeAntigravityGenMetadata } from '../protobuf.ts'
 import { withReadOnlySqlite } from '../sqlite.ts'
@@ -267,6 +286,430 @@ describe('Core audit regression pins', () => {
         db.close()
         fs.rmSync(isolatedDir, { recursive: true, force: true })
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('PeerHttpServer serializes overlapping reconfigure and stop without leaving orphaned listeners', async () => {
+    const server = new PeerHttpServer({
+      getMeta: () => ({
+        machineId: 'm-race',
+        alias: 'Race Box',
+        platform: 'win32',
+        version: '0.1.6',
+        providers: [],
+        lastScanAt: 0
+      }),
+      getUsage: () => ({
+        machineId: 'm-race',
+        alias: 'Race Box',
+        platform: 'win32',
+        version: '0.1.6',
+        generatedAt: Date.now(),
+        lastScanAt: 0,
+        range: { from: 0, to: Date.now() },
+        buckets: [],
+        totals: {
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 0,
+          turns: 0,
+          sessions: 0
+        },
+        byProvider: {},
+        byModel: {},
+        byOrigin: {},
+        byProject: {}
+      })
+    })
+
+    try {
+      // Fire overlapping start -> reconfigure -> stop without awaiting between them
+      const p1 = server.reconfigure({ enabled: true, host: '127.0.0.1', port: 0, token: 'tok-1' })
+      const p2 = server.reconfigure({ enabled: true, host: '127.0.0.1', port: 0, token: 'tok-2' })
+      const p3 = server.stop()
+      await Promise.all([p1, p2, p3])
+      const st = server.getStatus()
+      assert.equal(st.running, false)
+      assert.equal(st.state, 'stopped')
+    } finally {
+      await server.stop()
+    }
+  })
+
+  test('panel coordinator helpers reconcile stale machineId, order requests, serialize mutations, and fall back to execCommand copy', async () => {
+    const rec = reconcileSelectedMachine(
+      { range: '30d', machineId: 'deleted-peer', origin: 'all', includeSubagents: true },
+      [{ machineId: 'local-1' }]
+    )
+    assert.equal(rec.changed, true)
+    assert.equal(rec.query.machineId, 'all')
+
+    const seq = createRequestSequencer()
+    const r1 = seq.begin()
+    const r2 = seq.begin()
+    assert.equal(seq.isCurrent(r1.seq), false)
+    assert.equal(seq.isCurrent(r2.seq), true)
+    seq.markPendingBackground()
+    assert.equal(seq.end().shouldReplayPending, false)
+    const done = seq.end()
+    assert.equal(done.inFlight, 0)
+    assert.equal(done.shouldReplayPending, true)
+
+    const queue = createAsyncQueue()
+    const order: string[] = []
+    await Promise.all([
+      queue.enqueue(async () => {
+        await new Promise((r) => setTimeout(r, 15))
+        order.push('first')
+      }),
+      queue.enqueue(async () => {
+        order.push('second')
+      })
+    ])
+    assert.deepEqual(order, ['first', 'second'])
+
+    // Copy falls back to execCommand when navigator.clipboard.writeText rejects (sandboxed iframe)
+    let copiedText = ''
+    let execCalled = false
+    const fakeTa = {
+      value: '',
+      style: {} as Record<string, string>,
+      parentNode: null as { removeChild: (n: unknown) => void } | null,
+      setAttribute() {},
+      focus() {},
+      select() {
+        copiedText = this.value
+      },
+      setSelectionRange() {}
+    }
+    const fakeBody = {
+      appendChild(n: unknown) {
+        ;(n as typeof fakeTa).parentNode = fakeBody
+      },
+      removeChild(n: unknown) {
+        ;(n as typeof fakeTa).parentNode = null
+      }
+    }
+    const copyRes = await copyTextToClipboard('secret-tok-123', {
+      navigator: {
+        clipboard: {
+          writeText: async () => {
+            throw new Error('NotAllowedError')
+          }
+        }
+      },
+      document: {
+        body: fakeBody,
+        createElement: () => fakeTa,
+        execCommand: (cmd: string) => {
+          execCalled = cmd === 'copy'
+          return execCalled
+        }
+      }
+    })
+    assert.equal(copyRes.ok, true)
+    assert.equal(copyRes.method, 'exec-command')
+    assert.equal(copiedText, 'secret-tok-123')
+    assert.equal(fakeTa.parentNode, null)
+
+    // Partial failure in savePeerServerWithOptionalToken invokes onTokenSaved and tags err.savedToken
+    let onTokenSavedCalled = false
+    let caughtErr: (Error & { savedToken?: boolean }) | null = null
+    try {
+      await savePeerServerWithOptionalToken({
+        request: async (method) => {
+          if (method === 'peer.updateServer') throw new Error('bind failed')
+          return { ok: true }
+        },
+        machineAlias: 'Desk',
+        enabled: true,
+        host: '127.0.0.1',
+        port: 17831,
+        pendingToken: 'new-tok',
+        lastGeneratedToken: '',
+        onTokenSaved: () => {
+          onTokenSavedCalled = true
+        }
+      })
+    } catch (err) {
+      caughtErr = err as Error & { savedToken?: boolean }
+    }
+    assert.equal(onTokenSavedCalled, true)
+    assert.equal(caughtErr?.savedToken, true)
+  })
+
+  test('normalizeInclusiveUsage and parseFirstTimestampMs handle mixed conventions and zero/empty candidates', () => {
+    // Inclusive total with cacheWrite + reasoning
+    const inc = normalizeInclusiveUsage({
+      inputTokens: 10000,
+      cacheReadTokens: 6000,
+      cacheWriteTokens: 1000,
+      outputTokens: 500,
+      reasoningTokens: 200,
+      totalTokens: 10500
+    })
+    assert.equal(inc.inputTokens, 3000)
+    assert.equal(inc.outputTokens, 300)
+
+    // Mixed: input inclusive of cache, output disjoint from reasoning (total = 10000 + 500 + 200 = 10700)
+    const mixed = decomposeZCodeTokens({
+      inputTokens: 10000,
+      cacheReadTokens: 8000,
+      cacheWriteTokens: 0,
+      outputTokens: 500,
+      reasoningTokens: 200,
+      computedTotalTokens: 10700
+    })
+    assert.equal(mixed.inputTokens, 2000)
+    assert.equal(mixed.outputTokens, 500)
+
+    // ZCode total=0 subtracts both input cache and output reasoning symmetrically
+    const noTotal = decomposeZCodeTokens({
+      inputTokens: 10000,
+      cacheReadTokens: 8000,
+      cacheWriteTokens: 0,
+      outputTokens: 500,
+      reasoningTokens: 200,
+      computedTotalTokens: 0
+    })
+    assert.equal(noTotal.inputTokens, 2000)
+    assert.equal(noTotal.outputTokens, 300)
+
+    // parseFirstTimestampMs skips 0 and '' instead of stopping early
+    assert.equal(parseFirstTimestampMs([0, '', null, 1798120000], 999), 1798120000000)
+  })
+
+  test('MiniMax cross-DB cold vs warm scan preserves colliding autoincrement IDs and avoids session_peers fan-out', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-mm-crossdb-'))
+    const dirA = path.join(tmpDir, 'native')
+    const dirB = path.join(tmpDir, 'wsl')
+    fs.mkdirSync(dirA, { recursive: true })
+    fs.mkdirSync(dirB, { recursive: true })
+    try {
+      const { DatabaseSync } = await import('node:sqlite')
+      const makeDb = (dbFile: string, inputTok: number) => {
+        const db = new DatabaseSync(dbFile)
+        db.exec(`
+          CREATE TABLE token_usage (
+            id INTEGER PRIMARY KEY,
+            session_id TEXT,
+            model TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            ts INTEGER
+          );
+          CREATE TABLE session_peers (
+            session_id TEXT,
+            workspace_dir TEXT
+          );
+        `)
+        db.exec(`INSERT INTO token_usage (id, session_id, model, input_tokens, output_tokens, ts) VALUES (1, 's1', 'minimax-m2', ${inputTok}, 50, 1798120000000);`)
+        // Multiple peer rows for the same session must NOT duplicate the token_usage row
+        db.exec(`INSERT INTO session_peers (session_id, workspace_dir) VALUES ('s1', '/repo/a'), ('s1', '/repo/b');`)
+        db.close()
+      }
+      makeDb(path.join(dirA, 'sqlite.db'), 1000)
+      makeDb(path.join(dirB, 'sqlite.db'), 2000)
+
+      const discoveredPaths = [
+        {
+          id: 'mm-native',
+          provider: 'minimax' as const,
+          path: dirA,
+          label: 'MiniMax Native',
+          origin: 'external' as const,
+          env: 'native',
+          custom: false,
+          exists: true
+        },
+        {
+          id: 'mm-wsl',
+          provider: 'minimax' as const,
+          path: dirB,
+          label: 'MiniMax WSL',
+          origin: 'external' as const,
+          env: 'wsl:Ubuntu',
+          custom: false,
+          exists: true
+        }
+      ]
+      const baseSettings = {
+        machineAlias: 'Test',
+        enableAntigravity: false,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        disabledProviders: [],
+        enableWslScan: true,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 120,
+        customPaths: [],
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeers: []
+      }
+
+      const cold = await runLocalScan({
+        machineId: 'm1',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths,
+        adapters: [minimaxAdapter]
+      })
+      const warm = await runLocalScan({
+        machineId: 'm1',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: cold.updatedCache,
+        discoveredPaths,
+        adapters: [minimaxAdapter]
+      })
+
+      const coldInput = cold.buckets.reduce((s, b) => s + b.inputTokens, 0)
+      const warmInput = warm.buckets.reduce((s, b) => s + b.inputTokens, 0)
+      assert.equal(coldInput, 3000)
+      assert.equal(warmInput, 3000)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('Cline task_metadata fallback picks earliest model and DSH streams .jsonl.zstd with warm Pass 2 cache hit', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-cline-dsh-'))
+    try {
+      // 1. Cline earliest-model fallback when api_req_started precedes first model_usage entry
+      const taskDir = path.join(tmpDir, 'cline', 'tasks', 'task-early')
+      fs.mkdirSync(taskDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(taskDir, 'task_metadata.json'),
+        JSON.stringify({
+          model_usage: [
+            { ts: 2000, model_id: 'claude-sonnet-4' },
+            { ts: 9000, model_id: 'gpt-5' }
+          ]
+        })
+      )
+      fs.writeFileSync(
+        path.join(taskDir, 'ui_messages.json'),
+        JSON.stringify([
+          {
+            ts: 1500,
+            say: 'api_req_started',
+            text: JSON.stringify({ tokensIn: 400, tokensOut: 100 })
+          }
+        ])
+      )
+      const clineRes = await clineAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [
+          {
+            id: 'cline-1',
+            provider: 'cline',
+            path: path.join(tmpDir, 'cline'),
+            label: 'Cline',
+            origin: 'external',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+      assert.equal(clineRes.records.length, 1)
+      assert.equal(clineRes.records[0]!.model, 'claude-sonnet-4')
+
+      // 2. DSH streaming .jsonl.zstd + Pass 2 warm cache hit when identity.id differs from filename
+      const dshRoot = path.join(tmpDir, 'dsh')
+      const sessDir = path.join(dshRoot, 'sessions')
+      const cacheDir = path.join(dshRoot, 'session_projcache')
+      fs.mkdirSync(sessDir, { recursive: true })
+      fs.mkdirSync(cacheDir, { recursive: true })
+
+      const jsonlLines = [
+        JSON.stringify({
+          type: 'session_meta',
+          session_id: 'real-sess-id',
+          model: 'deepseek-v3',
+          timestamp: 1798120000000
+        }),
+        JSON.stringify({
+          type: 'turn_usage',
+          turn_id: 't1',
+          timestamp: 1798120001000,
+          usage: {
+            inputTokens: 1000,
+            cacheReadTokens: 600,
+            cacheWriteTokens: 100,
+            outputTokens: 300,
+            reasoningTokens: 50,
+            totalTokens: 1300
+          }
+        })
+      ].join('\n')
+      fs.writeFileSync(
+        path.join(sessDir, 'real-sess-id.jsonl.zstd'),
+        zlib.zstdCompressSync(Buffer.from(jsonlLines, 'utf8'))
+      )
+      // Projcache file has DIFFERENT filename than identity.id ('real-sess-id')
+      fs.writeFileSync(
+        path.join(cacheDir, 'alias-name.json'),
+        JSON.stringify({
+          identity: { id: 'real-sess-id' },
+          usage: { inputTokens: 1000, outputTokens: 300 },
+          model: 'deepseek-v3',
+          updated_at: 1798120002000
+        })
+      )
+
+      const dshSource = {
+        id: 'dsh-1',
+        provider: 'dsh' as const,
+        path: dshRoot,
+        label: 'DSH',
+        origin: 'external' as const,
+        env: 'native',
+        custom: false,
+        exists: true
+      }
+      const dshCold = await dshAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [dshSource],
+        cache: {}
+      })
+      assert.equal(dshCold.records.length, 1)
+      assert.equal(dshCold.records[0]!.inputTokens, 300) // 1000 - 600 - 100
+      assert.equal(dshCold.records[0]!.outputTokens, 250) // 300 - 50
+
+      const dshWarm = await dshAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [dshSource],
+        cache: dshCold.updatedCacheEntries
+      })
+      assert.equal(dshWarm.records.length, 0)
+      assert.equal(Object.keys(dshWarm.updatedCacheEntries).length, 0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('walkFiles supports single-file roots cleanly', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-walk-'))
+    try {
+      const f = path.join(tmpDir, 'single.jsonl')
+      fs.writeFileSync(f, '{}\n')
+      const matched = walkFiles(f, (name) => name.endsWith('.jsonl'))
+      assert.deepEqual(matched, [f])
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

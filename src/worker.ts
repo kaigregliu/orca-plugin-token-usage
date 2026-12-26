@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -581,6 +582,80 @@ async function readPeerAuthToken(rt: WorkerRuntime): Promise<string | null> {
   }
 }
 
+async function runClipboardCommand(
+  cmd: string,
+  args: string[],
+  text: string,
+  timeoutMs = 3000
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(ok)
+    }
+
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(cmd, args, {
+        stdio: ['pipe', 'ignore', 'ignore'],
+        windowsHide: true
+      })
+    } catch {
+      finish(false)
+      return
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // Ignore kill error
+      }
+      finish(false)
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+
+    child.on('error', () => finish(false))
+    child.on('close', (code) => finish(code === 0))
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {})
+      child.stdin.end(text, 'utf8')
+    } else {
+      finish(false)
+    }
+  })
+}
+
+export async function writeTextToOsClipboard(
+  text: string,
+  platform: NodeJS.Platform = process.platform
+): Promise<boolean> {
+  if (!text) return false
+  if (platform === 'win32') {
+    return runClipboardCommand('clip.exe', [], text)
+  }
+  if (platform === 'darwin') {
+    return runClipboardCommand('pbcopy', [], text)
+  }
+  const linuxTools: [string, string[]][] = [
+    ['wl-copy', []],
+    ['xclip', ['-selection', 'clipboard']],
+    ['xsel', ['--clipboard', '--input']]
+  ]
+  for (const [cmd, args] of linuxTools) {
+    if (await runClipboardCommand(cmd, args, text)) {
+      return true
+    }
+  }
+  return false
+}
+
 async function syncPeerServer(rt: WorkerRuntime): Promise<void> {
   const token = await readPeerAuthToken(rt)
   await rt.peerServer.reconfigure({
@@ -1001,6 +1076,17 @@ function registerHandlers(rt: WorkerRuntime): void {
           ? await refreshRemotePeersOnly(rt)
           : rt.peerStatuses
       return { ok: true as const, token, status: rt.peerServer.getStatus(), peers }
+    }),
+
+    handleStrict('peer.copyToken', async () => {
+      const token = await readPeerAuthToken(rt)
+      if (!token) {
+        return { ok: false, error: 'Bearer token is not configured.' }
+      }
+      const copied = await writeTextToOsClipboard(token)
+      return copied
+        ? { ok: true }
+        : { ok: false, error: 'System clipboard command is unavailable.' }
     }),
 
     handleStrict('peer.saveRemotes', async ({ peers }) => {

@@ -133,24 +133,7 @@
               <h3>Custom Source Paths</h3>
               <div id="customPathsList" class="stack-xs"></div>
               <form id="addCustomPathForm" class="inline-form">
-                <select id="customPathProvider" class="select-ctrl">
-                  <option value="antigravity">Antigravity</option>
-                  <option value="codex">Codex</option>
-                  <option value="kimi">Kimi CLI / Code</option>
-                  <option value="claude">Claude Code</option>
-                  <option value="grok">Grok Build (Cursor)</option>
-                  <option value="opencode">OpenCode</option>
-                  <option value="zcode">GLM / ZCode</option>
-                  <option value="hermes">Hermes Agent</option>
-                  <option value="minimax">MiniMax Code</option>
-                  <option value="mimocode">MiMo Code</option>
-                  <option value="gemini">Gemini CLI</option>
-                  <option value="dsh">DeepSeek Harness</option>
-                  <option value="cline">Cline</option>
-                  <option value="roocode">Roo Code</option>
-                  <option value="kilocode">Kilo Code</option>
-                  <option value="pi">Pi / OMP</option>
-                </select>
+                <select id="customPathProvider" class="select-ctrl" aria-label="Provider"></select>
                 <input id="customPathInput" class="input-ctrl" type="text" placeholder="Absolute path to logs/sessions folder" required />
                 <input id="customPathLabel" class="input-ctrl" type="text" placeholder="Label (optional)" />
                 <button class="btn btn-primary btn-sm" type="submit">Add Path</button>
@@ -228,6 +211,7 @@
                 <div class="generated-token-banner-text">
                   <div class="generated-token-banner-title">New token generated &amp; saved on this machine</div>
                   <div>Copy this exact token now and paste it into your other Orca machines so they match.</div>
+                  <input id="generatedTokenDisplay" class="input-ctrl mono generated-token-input" type="text" readonly aria-label="Generated Bearer token" />
                 </div>
                 <button id="btnCopyGeneratedBannerToken" class="btn btn-primary btn-sm" type="button">Copy Token</button>
               </div>
