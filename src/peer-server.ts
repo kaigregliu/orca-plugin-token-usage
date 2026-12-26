@@ -167,12 +167,24 @@ export class PeerHttpServer {
   private state: PeerServerStatus['state'] = 'stopped'
   private lastError: string | undefined
   private boundPort: number = 17831
+  private lifecycleChain: Promise<void> = Promise.resolve()
+  private lifecycleGen = 0
   private readonly provider: PeerServerDataProvider
   private readonly log: (msg: string) => void
 
   constructor(provider: PeerServerDataProvider, log: (msg: string) => void = () => {}) {
     this.provider = provider
     this.log = log
+  }
+
+  private enqueueLifecycle<T>(op: (gen: number) => Promise<T>): Promise<T> {
+    const gen = ++this.lifecycleGen
+    const run = this.lifecycleChain.then(() => op(gen))
+    this.lifecycleChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
   }
 
   getStatus(): PeerServerStatus {
@@ -189,7 +201,7 @@ export class PeerHttpServer {
     }
   }
 
-  async reconfigure(next: PeerServerConfig): Promise<PeerServerStatus> {
+  reconfigure(next: PeerServerConfig): Promise<PeerServerStatus> {
     const normalized: PeerServerConfig = {
       enabled: Boolean(next.enabled),
       host: normalizeBindHost(next.host),
@@ -197,39 +209,48 @@ export class PeerHttpServer {
       token: next.token && next.token.trim().length > 0 ? next.token.trim() : null
     }
 
-    const sameBind =
-      this.server !== null &&
-      this.state === 'listening' &&
-      this.config.enabled === normalized.enabled &&
-      this.config.host === normalized.host &&
-      this.config.port === normalized.port
+    return this.enqueueLifecycle(async (gen) => {
+      if (gen !== this.lifecycleGen) {
+        return this.getStatus()
+      }
 
-    this.config = normalized
+      const sameBind =
+        this.server !== null &&
+        this.state === 'listening' &&
+        this.config.enabled === normalized.enabled &&
+        this.config.host === normalized.host &&
+        this.config.port === normalized.port
 
-    if (!normalized.enabled) {
-      await this.stop()
+      this.config = normalized
+
+      if (!normalized.enabled) {
+        await this.stopInternal()
+        return this.getStatus()
+      }
+
+      if (!normalized.token && !isLoopbackHost(normalized.host)) {
+        await this.stopInternal()
+        this.state = 'blocked_no_token'
+        this.lastError =
+          'Refusing to bind Peer HTTP server on a non-loopback address without a Bearer token.'
+        this.log(`[peer-server] ${this.lastError}`)
+        return this.getStatus()
+      }
+
+      if (sameBind) {
+        return this.getStatus()
+      }
+
+      await this.stopInternal()
+      if (gen !== this.lifecycleGen) {
+        return this.getStatus()
+      }
+      await this.start(normalized.host, normalized.port, gen)
       return this.getStatus()
-    }
-
-    if (!normalized.token && !isLoopbackHost(normalized.host)) {
-      await this.stop()
-      this.state = 'blocked_no_token'
-      this.lastError =
-        'Refusing to bind Peer HTTP server on a non-loopback address without a Bearer token.'
-      this.log(`[peer-server] ${this.lastError}`)
-      return this.getStatus()
-    }
-
-    if (sameBind) {
-      return this.getStatus()
-    }
-
-    await this.stop()
-    await this.start(normalized.host, normalized.port)
-    return this.getStatus()
+    })
   }
 
-  private async start(host: string, port: number): Promise<void> {
+  private async start(host: string, port: number, gen: number): Promise<void> {
     this.lastError = undefined
     const srv = http.createServer((req, res) => {
       this.handleRequest(req, res)
@@ -244,6 +265,13 @@ export class PeerHttpServer {
     await new Promise<void>((resolve) => {
       let settled = false
       const onError = (err: Error) => {
+        if (gen !== this.lifecycleGen) {
+          if (!settled) {
+            settled = true
+            resolve()
+          }
+          return
+        }
         this.lastError = err.message
         this.log(`[peer-server] Server error on ${host}:${port}: ${err.message}`)
         if (!settled) {
@@ -262,6 +290,18 @@ export class PeerHttpServer {
       srv.listen(port, host, () => {
         if (settled) return
         settled = true
+        if (gen !== this.lifecycleGen) {
+          try {
+            srv.close()
+            if (typeof srv.closeAllConnections === 'function') {
+              srv.closeAllConnections()
+            }
+          } catch {
+            // Ignore close failure on superseded server
+          }
+          resolve()
+          return
+        }
         this.server = srv
         const addr = srv.address()
         this.boundPort =
@@ -275,7 +315,11 @@ export class PeerHttpServer {
     })
   }
 
-  async stop(timeoutMs = 1500): Promise<void> {
+  stop(timeoutMs = 1500): Promise<void> {
+    return this.enqueueLifecycle(() => this.stopInternal(timeoutMs))
+  }
+
+  private async stopInternal(timeoutMs = 1500): Promise<void> {
     const srv = this.server
     this.server = null
     this.state = 'stopped'

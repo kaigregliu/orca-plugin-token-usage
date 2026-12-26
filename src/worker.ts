@@ -239,20 +239,64 @@ function parseChunkMeta(raw: unknown): ChunkMeta | null {
   return { gen: o.gen, chunks: o.chunks }
 }
 
+async function loadChunkedStorage(
+  storage: Pick<OrcaWorkerApi['storage'], 'get'>,
+  metaKey: string,
+  chunkKeyPrefix: string
+): Promise<{ meta: Record<string, unknown>; chunks: (JsonValue | null)[] } | null> {
+  const metaRaw = await storage.get(metaKey)
+  const meta = parseChunkMeta(metaRaw)
+  if (!meta) return null
+  const chunks = await Promise.all(
+    Array.from({ length: meta.chunks }, (_, i) =>
+      storage.get(`${chunkKeyPrefix}${meta.gen}:${i}`).catch(() => null)
+    )
+  )
+  return { meta: metaRaw as Record<string, unknown>, chunks }
+}
+
+async function saveChunkedStorage(
+  storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>,
+  metaKey: string,
+  chunkKeyPrefix: string,
+  chunks: JsonValue[],
+  extraMeta: Record<string, unknown> = {}
+): Promise<void> {
+  const prevMeta = parseChunkMeta(await storage.get(metaKey).catch(() => null))
+  const nextGen = (prevMeta?.gen ?? 0) + 1
+
+  // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer, then delete old chunks
+  await Promise.all(
+    chunks.map((chunk, i) => storage.set(`${chunkKeyPrefix}${nextGen}:${i}`, toStrictJson(chunk)))
+  )
+  await storage.set(
+    metaKey,
+    toStrictJson({
+      ...extraMeta,
+      gen: nextGen,
+      chunks: chunks.length
+    })
+  )
+
+  if (prevMeta) {
+    await Promise.all(
+      Array.from({ length: prevMeta.chunks }, (_, i) =>
+        storage.delete(`${chunkKeyPrefix}${prevMeta.gen}:${i}`).catch(() => {})
+      )
+    )
+  }
+}
+
 async function loadFileCache(orca: OrcaWorkerApi): Promise<FileScanCache> {
   const merged: FileScanCache = {}
   try {
-    const meta = parseChunkMeta(await orca.storage.get(STORAGE_KEYS.fileCacheMeta))
-    if (!meta || meta.chunks === 0) return merged
-
-    const chunks = await Promise.all(
-      Array.from({ length: meta.chunks }, (_, i) =>
-        orca.storage
-          .get(`${STORAGE_KEYS.fileCacheChunkPrefix}${meta.gen}:${i}`)
-          .catch(() => null)
-      )
+    const loaded = await loadChunkedStorage(
+      orca.storage,
+      STORAGE_KEYS.fileCacheMeta,
+      STORAGE_KEYS.fileCacheChunkPrefix
     )
-    for (const chunk of chunks) {
+    if (!loaded) return merged
+    for (const chunk of loaded.chunks) {
       if (chunk && typeof chunk === 'object' && !Array.isArray(chunk)) {
         Object.assign(merged, chunk as unknown as FileScanCache)
       }
@@ -265,16 +309,19 @@ async function loadFileCache(orca: OrcaWorkerApi): Promise<FileScanCache> {
 
 async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise<void> {
   try {
-    const entries = Object.entries(cache)
-    const chunks: FileScanCache[] = []
+    const chunks: JsonValue[] = []
     let current: FileScanCache = {}
     let currentBytes = 2
 
-    for (const [k, v] of entries) {
+    for (const [k, v] of Object.entries(cache)) {
       const strictEntry = toStrictJson(v)
       const entrySize = Buffer.byteLength(JSON.stringify({ [k]: strictEntry }), 'utf8')
+      if (entrySize > MAX_CACHE_CHUNK_BYTES) {
+        // Skip single oversized file entry so it does not abort persistence for all other files
+        continue
+      }
       if (currentBytes + entrySize > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
-        chunks.push(current)
+        chunks.push(current as unknown as JsonValue)
         current = {}
         currentBytes = 2
       }
@@ -282,61 +329,36 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
       currentBytes += entrySize
     }
     if (Object.keys(current).length > 0) {
-      chunks.push(current)
+      chunks.push(current as unknown as JsonValue)
     }
 
-    const prevMeta = parseChunkMeta(
-      await orca.storage.get(STORAGE_KEYS.fileCacheMeta).catch(() => null)
-    )
-    const nextGen = (prevMeta?.gen ?? 0) + 1
-
-    // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer, then delete old chunks
-    await Promise.all(
-      chunks.map((chunk, i) =>
-        orca.storage.set(
-          `${STORAGE_KEYS.fileCacheChunkPrefix}${nextGen}:${i}`,
-          toStrictJson(chunk)
-        )
-      )
-    )
-    await orca.storage.set(
+    await saveChunkedStorage(
+      orca.storage,
       STORAGE_KEYS.fileCacheMeta,
-      toStrictJson({
-        gen: nextGen,
-        chunks: chunks.length
-      })
+      STORAGE_KEYS.fileCacheChunkPrefix,
+      chunks
     )
-
-    if (prevMeta) {
-      await Promise.all(
-        Array.from({ length: prevMeta.chunks }, (_, i) =>
-          orca.storage
-            .delete(`${STORAGE_KEYS.fileCacheChunkPrefix}${prevMeta.gen}:${i}`)
-            .catch(() => {})
-        )
-      )
-    }
   } catch (err) {
-    orca.log(
+    safeLog(
+      orca,
       `[storage] Failed to persist file cache: ${err instanceof Error ? err.message : String(err)}`
     )
   }
 }
 
-export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | 'log'>): PeerStorageAdapter {
+export function createPeerStorageAdapter(
+  orca: Pick<OrcaWorkerApi, 'storage' | 'log'>
+): PeerStorageAdapter {
   return {
     async getCached(peerId: string): Promise<CachedPeerSnapshot | null> {
       try {
-        const metaRaw = await orca.storage.get(`${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`)
-        if (!metaRaw || typeof metaRaw !== 'object' || Array.isArray(metaRaw)) {
-          return null
-        }
-        const m = metaRaw as Record<string, unknown>
-        const gen = typeof m.gen === 'number' && Number.isInteger(m.gen) ? m.gen : 0
-        const chunkCount =
-          typeof m.chunks === 'number' && Number.isInteger(m.chunks) && m.chunks >= 0
-            ? m.chunks
-            : 0
+        const loaded = await loadChunkedStorage(
+          orca.storage,
+          `${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`,
+          `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:`
+        )
+        if (!loaded) return null
+        const m = loaded.meta
         if (
           typeof m.machineId !== 'string' ||
           typeof m.alias !== 'string' ||
@@ -346,15 +368,8 @@ export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | '
           return null
         }
 
-        const chunkValues = await Promise.all(
-          Array.from({ length: chunkCount }, (_, i) =>
-            orca.storage
-              .get(`${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:${gen}:${i}`)
-              .catch(() => null)
-          )
-        )
         const buckets: AggregatedBucket[] = []
-        for (const chunk of chunkValues) {
+        for (const chunk of loaded.chunks) {
           if (Array.isArray(chunk)) {
             buckets.push(...(chunk as unknown as AggregatedBucket[]))
           }
@@ -374,7 +389,7 @@ export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | '
 
     async setCached(peerId: string, snapshot: CachedPeerSnapshot): Promise<void> {
       try {
-        const chunks: AggregatedBucket[][] = []
+        const chunks: JsonValue[] = []
         let current: AggregatedBucket[] = []
         let currentBytes = 2
 
@@ -382,7 +397,7 @@ export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | '
           const strictBucket = toStrictJson(bucket) as unknown as AggregatedBucket
           const bSize = Buffer.byteLength(JSON.stringify(strictBucket), 'utf8') + 1
           if (currentBytes + bSize > MAX_CACHE_CHUNK_BYTES && current.length > 0) {
-            chunks.push(current)
+            chunks.push(current as unknown as JsonValue)
             current = []
             currentBytes = 2
           }
@@ -390,46 +405,21 @@ export function createPeerStorageAdapter(orca: Pick<OrcaWorkerApi, 'storage' | '
           currentBytes += bSize
         }
         if (current.length > 0) {
-          chunks.push(current)
+          chunks.push(current as unknown as JsonValue)
         }
 
-        const prevRaw = await orca.storage
-          .get(`${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`)
-          .catch(() => null)
-        const prevMeta = parseChunkMeta(prevRaw)
-        const nextGen = (prevMeta?.gen ?? 0) + 1
-
-        await Promise.all(
-          chunks.map((chunk, i) =>
-            orca.storage.set(
-              `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:${nextGen}:${i}`,
-              toStrictJson(chunk)
-            )
-          )
-        )
-        await orca.storage.set(
+        await saveChunkedStorage(
+          orca.storage,
           `${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`,
-          toStrictJson({
-            gen: nextGen,
-            chunks: chunks.length,
+          `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:`,
+          chunks,
+          {
             machineId: snapshot.machineId,
             alias: snapshot.alias,
             platform: snapshot.platform,
             lastSyncedAt: snapshot.lastSyncedAt
-          })
+          }
         )
-
-        if (prevMeta) {
-          await Promise.all(
-            Array.from({ length: prevMeta.chunks }, (_, i) =>
-              orca.storage
-                .delete(
-                  `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:${prevMeta.gen}:${i}`
-                )
-                .catch(() => {})
-            )
-          )
-        }
       } catch (err) {
         orca.log(
           `[storage] Failed to persist peer cache for ${peerId}: ${err instanceof Error ? err.message : String(err)}`
@@ -813,14 +803,18 @@ async function performRefresh(rt: WorkerRuntime, forceFull = false): Promise<voi
 
 async function writeOwnSettings(
   rt: WorkerRuntime,
-  writer: () => Promise<void>
+  writer: () => Promise<void>,
+  options: { invalidateScan?: boolean } = {}
 ): Promise<void> {
+  const invalidateScan = options.invalidateScan ?? true
   rt.selfSettingsWrites++
   try {
     await writer()
     const raw = await rt.orca.settings.get()
     rt.settings = readSettingsFromRecord(raw)
-    rt.scanGeneration++
+    if (invalidateScan) {
+      rt.scanGeneration++
+    }
   } finally {
     // Allow synchronous/microtask onDidChange notifications triggered by our own set() to see the guard
     await Promise.resolve()
@@ -928,10 +922,14 @@ function registerHandlers(rt: WorkerRuntime): void {
 
     handleStrict('display.setShowCost', async ({ enabled }) => {
       const next = Boolean(enabled)
-      await writeOwnSettings(rt, async () => {
-        await orca.settings.set('showCostEstimates', next)
-        await orca.settings.set('showCostInStatusBar', next)
-      })
+      await writeOwnSettings(
+        rt,
+        async () => {
+          await orca.settings.set('showCostEstimates', next)
+          await orca.settings.set('showCostInStatusBar', next)
+        },
+        { invalidateScan: false }
+      )
       await updateStatusBar(rt)
       return {
         ok: true as const,
@@ -955,21 +953,25 @@ function registerHandlers(rt: WorkerRuntime): void {
     }),
 
     handleStrict('peer.updateServer', async (input) => {
-      await writeOwnSettings(rt, async () => {
-        if (typeof input.machineAlias === 'string') {
-          await orca.settings.set('machineAlias', input.machineAlias.trim().slice(0, 64))
-        }
-        if (typeof input.enabled === 'boolean') {
-          await orca.settings.set('peerServerEnabled', input.enabled)
-        }
-        if (typeof input.host === 'string' && input.host.trim()) {
-          await orca.settings.set('peerServerHost', input.host.trim().slice(0, 128))
-        }
-        if (typeof input.port === 'number' && Number.isFinite(input.port)) {
-          const clamped = Math.max(1024, Math.min(65535, Math.floor(input.port)))
-          await orca.settings.set('peerServerPort', clamped)
-        }
-      })
+      await writeOwnSettings(
+        rt,
+        async () => {
+          if (typeof input.machineAlias === 'string') {
+            await orca.settings.set('machineAlias', input.machineAlias.trim().slice(0, 64))
+          }
+          if (typeof input.enabled === 'boolean') {
+            await orca.settings.set('peerServerEnabled', input.enabled)
+          }
+          if (typeof input.host === 'string' && input.host.trim()) {
+            await orca.settings.set('peerServerHost', input.host.trim().slice(0, 128))
+          }
+          if (typeof input.port === 'number' && Number.isFinite(input.port)) {
+            const clamped = Math.max(1024, Math.min(65535, Math.floor(input.port)))
+            await orca.settings.set('peerServerPort', clamped)
+          }
+        },
+        { invalidateScan: false }
+      )
       await syncPeerServer(rt)
       return { ok: true as const, status: rt.peerServer.getStatus() }
     }),
