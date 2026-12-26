@@ -15,15 +15,19 @@ import {
   type CachedFileEntry,
   type UsageAdapter,
   asRecord,
+  buildFileCacheKey,
   canonicalizeFilePath,
   fileStatFingerprint,
+  getTableColumns,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
-  parseTimestampMs,
+  parseFirstTimestampMs,
   readWalStats,
   recordsToCompactBuckets,
   resolveSqliteDbPath,
-  toNonNegInt
+  toNonNegInt,
+  walkFiles
 } from './index.ts'
 
 function extractModelId(data: Record<string, unknown>, provider: LocalProviderId): string {
@@ -52,17 +56,16 @@ function parseOpenCodeMessageData(args: {
   const tokens = asRecord(args.rawData.tokens)
   if (!tokens) return null
 
-  const inputTokens = toNonNegInt(tokens.input)
-  const outputTokens = toNonNegInt(tokens.output)
-  const reasoningTokens = toNonNegInt(tokens.reasoning)
   const cacheObj = asRecord(tokens.cache)
-  const cacheReadTokens = cacheObj ? toNonNegInt(cacheObj.read) : 0
-  const cacheWriteTokens = cacheObj ? toNonNegInt(cacheObj.write) : 0
+  const counts = {
+    inputTokens: toNonNegInt(tokens.input),
+    cacheReadTokens: cacheObj ? toNonNegInt(cacheObj.read) : 0,
+    cacheWriteTokens: cacheObj ? toNonNegInt(cacheObj.write) : 0,
+    outputTokens: toNonNegInt(tokens.output),
+    reasoningTokens: toNonNegInt(tokens.reasoning)
+  }
 
-  if (
-    inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
-    0
-  ) {
+  if (!hasAnyTokens(counts)) {
     return null
   }
 
@@ -71,8 +74,8 @@ function parseOpenCodeMessageData(args: {
   const sessionId =
     args.rowSessionId ?? nonEmptyString(args.rawData.sessionID) ?? 'unknown'
   const timeObj = asRecord(args.rawData.time)
-  const timestampMs = parseTimestampMs(
-    timeObj?.completed ?? timeObj?.created ?? args.rowTimeCreated,
+  const timestampMs = parseFirstTimestampMs(
+    [timeObj?.completed, timeObj?.created, args.rowTimeCreated],
     args.fallbackTimestampMs
   )
 
@@ -88,38 +91,10 @@ function parseOpenCodeMessageData(args: {
     projectName: inferProjectNameFromPath(args.directory),
     model: extractModelId(args.rawData, args.provider),
     timestampMs,
-    inputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    outputTokens,
-    reasoningTokens,
+    ...counts,
     granularity: 'turn',
     dedupKey: `${args.provider}:${sessionId}:${msgId}`
   }
-}
-
-function walkJsonFiles(rootDir: string): string[] {
-  if (!fs.existsSync(rootDir)) return []
-  const out: string[] = []
-  const stack = [rootDir]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-      } else if (ent.isFile() && ent.name.endsWith('.json')) {
-        out.push(full)
-      }
-    }
-  }
-  return out
 }
 
 interface LegacySessionMeta {
@@ -132,7 +107,7 @@ function fingerprintLegacySessionDir(storageDir: string): {
   fingerprint: string
 } {
   const sessionDir = path.join(storageDir, 'session')
-  const files = walkJsonFiles(sessionDir)
+  const files = walkFiles(sessionDir, (name) => name.endsWith('.json'))
   let maxMtime = 0
   let totalSize = 0
   for (const f of files) {
@@ -169,6 +144,8 @@ async function readDbMessageIds(dbPath: string): Promise<Set<string>> {
   const ids = new Set<string>()
   await withReadOnlySqlite(dbPath, (db) => {
     if (!db.hasTable('message')) return
+    const mCols = getTableColumns(db, 'message')
+    if (!mCols.has('id')) return
     const rows = db.all<{ id?: unknown }>('SELECT id FROM message')
     for (const r of rows) {
       const id = nonEmptyString(r.id)
@@ -199,6 +176,9 @@ export function createOpenCodeLikeAdapter(config: {
       const warnings: string[] = []
       const seenSessionIds = new Set<string>()
       const platform = ctx.platform as NodeJS.Platform
+      const pushWarning = (w: string) => {
+        if (!warnings.includes(w)) warnings.push(w)
+      }
 
       const dbCandidatesByCanon = new Map<
         string,
@@ -238,7 +218,7 @@ export function createOpenCodeLikeAdapter(config: {
         if (scanLegacyStorageJson) {
           const storageDir = path.join(src.path, 'storage')
           const msgDir = path.join(storageDir, 'message')
-          const messageFiles = walkJsonFiles(msgDir)
+          const messageFiles = walkFiles(msgDir, (name) => name.endsWith('.json'))
           if (messageFiles.length > 0) {
             srcFiles += messageFiles.length
             legacySources.push({ src, storageDir, messageFiles, dbPath })
@@ -257,7 +237,7 @@ export function createOpenCodeLikeAdapter(config: {
         })
       }
 
-      const dbMessageIdsByCanon = new Map<string, Set<string>>()
+      const dbMessageIdsByCanon = new Map<string, Set<string> | null>()
       let sqliteUnavailable = false
 
       for (const [canon, { dbPath, src }] of dbCandidatesByCanon.entries()) {
@@ -268,7 +248,7 @@ export function createOpenCodeLikeAdapter(config: {
           continue
         }
         const { walMtimeMs, walSize } = readWalStats(dbPath)
-        const cacheKey = `${provider}::db::${canon}`
+        const cacheKey = buildFileCacheKey(provider, src.origin, src.env, canon)
         activeFileKeys.push(cacheKey)
         const cached = ctx.cache[cacheKey]
         if (
@@ -283,12 +263,15 @@ export function createOpenCodeLikeAdapter(config: {
             for (const sid of b.sessionIds) seenSessionIds.add(sid)
           }
           for (const w of cached.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
+            pushWarning(w)
           }
           continue
         }
 
-        if (sqliteUnavailable) continue
+        if (sqliteUnavailable) {
+          dbMessageIdsByCanon.set(canon, null)
+          continue
+        }
 
         try {
           const dbRecords: UsageRecord[] = []
@@ -299,10 +282,26 @@ export function createOpenCodeLikeAdapter(config: {
 
           await withReadOnlySqlite(dbPath, (db) => {
             if (!db.hasTable('message')) return
+            const mCols = getTableColumns(db, 'message')
+            if (!mCols.has('data')) return
             const hasSession = db.hasTable('session')
-            const sql = hasSession
-              ? 'SELECT m.id, m.session_id, m.time_created, m.data, s.directory, s.parent_id FROM message m LEFT JOIN session s ON s.id = m.session_id'
-              : 'SELECT m.id, m.session_id, m.time_created, m.data FROM message m'
+            const sCols = hasSession ? getTableColumns(db, 'session') : new Set<string>()
+            const canJoinSession = hasSession && sCols.has('id') && mCols.has('session_id')
+            const selectParts = [
+              mCols.has('id') ? 'm.id AS id' : 'NULL AS id',
+              mCols.has('session_id') ? 'm.session_id AS session_id' : 'NULL AS session_id',
+              mCols.has('time_created') ? 'm.time_created AS time_created' : 'NULL AS time_created',
+              'm.data AS data',
+              ...(canJoinSession
+                ? [
+                    sCols.has('directory') ? 's.directory AS directory' : 'NULL AS directory',
+                    sCols.has('parent_id') ? 's.parent_id AS parent_id' : 'NULL AS parent_id'
+                  ]
+                : ['NULL AS directory', 'NULL AS parent_id'])
+            ]
+            const fromClause = canJoinSession
+              ? 'FROM message m LEFT JOIN session s ON s.id = m.session_id'
+              : 'FROM message m'
             const rows = db.all<{
               id?: unknown
               session_id?: unknown
@@ -310,7 +309,7 @@ export function createOpenCodeLikeAdapter(config: {
               data?: unknown
               directory?: unknown
               parent_id?: unknown
-            }>(sql)
+            }>(`SELECT ${selectParts.join(', ')} ${fromClause}`)
 
             for (const row of rows) {
               const rowMsgId = nonEmptyString(row.id)
@@ -355,7 +354,7 @@ export function createOpenCodeLikeAdapter(config: {
           allRecords.push(...dbRecords)
           for (const sid of dbSessions) seenSessionIds.add(sid)
           for (const w of dbWarnings) {
-            if (!warnings.includes(w)) warnings.push(w)
+            pushWarning(w)
           }
           updatedCacheEntries[cacheKey] = {
             mtimeMs: stat.mtimeMs,
@@ -367,12 +366,13 @@ export function createOpenCodeLikeAdapter(config: {
             warnings: dbWarnings
           }
         } catch (err) {
+          dbMessageIdsByCanon.set(canon, null)
           if (err instanceof SqliteBackendUnavailableError) {
-            if (!warnings.includes(err.message)) warnings.push(err.message)
+            pushWarning(err.message)
             sqliteUnavailable = true
             continue
           }
-          warnings.push(
+          pushWarning(
             `${label} DB parse failed (${path.basename(dbPath)}): ${err instanceof Error ? err.message : String(err)}`
           )
         }
@@ -395,18 +395,31 @@ export function createOpenCodeLikeAdapter(config: {
           return sessionMetaById
         }
 
-        const ensureDbMessageIds = async (): Promise<Set<string>> => {
-          if (!dbCanon || !legacy.dbPath || sqliteUnavailable) return new Set()
-          let ids = dbMessageIdsByCanon.get(dbCanon)
-          if (!ids) {
-            try {
-              ids = await readDbMessageIds(legacy.dbPath)
-            } catch {
-              ids = new Set()
-            }
-            dbMessageIdsByCanon.set(dbCanon, ids)
+        const ensureDbMessageIds = async (): Promise<Set<string> | null> => {
+          if (!dbCanon || !legacy.dbPath) return new Set()
+          if (dbMessageIdsByCanon.has(dbCanon)) {
+            return dbMessageIdsByCanon.get(dbCanon) ?? null
           }
-          return ids
+          if (sqliteUnavailable) {
+            dbMessageIdsByCanon.set(dbCanon, null)
+            return null
+          }
+          try {
+            const ids = await readDbMessageIds(legacy.dbPath)
+            dbMessageIdsByCanon.set(dbCanon, ids)
+            return ids
+          } catch (err) {
+            dbMessageIdsByCanon.set(dbCanon, null)
+            if (err instanceof SqliteBackendUnavailableError) {
+              pushWarning(err.message)
+              sqliteUnavailable = true
+            } else {
+              pushWarning(
+                `${label} legacy dedup skipped (${path.basename(legacy.dbPath)}): ${err instanceof Error ? err.message : String(err)}`
+              )
+            }
+            return null
+          }
         }
 
         for (const msgPath of legacy.messageFiles) {
@@ -422,7 +435,12 @@ export function createOpenCodeLikeAdapter(config: {
           }
 
           const auxFingerprint = `${dbFp}|${sessionDirStat.fingerprint}`
-          const cacheKey = `${provider}::legacy::${canon}`
+          const cacheKey = buildFileCacheKey(
+            provider,
+            legacy.src.origin,
+            legacy.src.env,
+            canon
+          )
           activeFileKeys.push(cacheKey)
           const cached = ctx.cache[cacheKey]
           if (
@@ -439,9 +457,18 @@ export function createOpenCodeLikeAdapter(config: {
           }
 
           try {
+            const dbIds = await ensureDbMessageIds()
+            if (dbIds === null) {
+              if (legacy.dbPath) {
+                pushWarning(
+                  `Skipped uncached legacy ${label} JSON files because ${path.basename(legacy.dbPath)} could not be read for deduplication`
+                )
+              }
+              continue
+            }
+
             const parsed = asRecord(JSON.parse(fs.readFileSync(msgPath, 'utf8')))
             const msgId = nonEmptyString(parsed?.id) ?? path.basename(msgPath, '.json')
-            const dbIds = await ensureDbMessageIds()
             if (!parsed || dbIds.has(msgId)) {
               updatedCacheEntries[cacheKey] = {
                 mtimeMs: stat.mtimeMs,

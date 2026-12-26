@@ -1,35 +1,19 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import { PROVIDER_LABELS } from '../providers.ts'
-import { SqliteBackendUnavailableError, type SqliteReader, withReadOnlySqlite } from '../sqlite.ts'
-import type {
-  AggregatedBucket,
-  SourcePathHealth,
-  UsageRecord
-} from '../types.ts'
+import { withReadOnlySqlite } from '../sqlite.ts'
+import type { UsageRecord } from '../types.ts'
 import {
   type AdapterScanContext,
   type AdapterScanResult,
-  type CachedFileEntry,
   type UsageAdapter,
-  canonicalizeFilePath,
+  getTableColumns,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
-  parseTimestampMs,
-  readWalStats,
-  recordsToCompactBuckets,
+  parseFirstTimestampMs,
   resolveSqliteDbPath,
+  scanSingleFileSources,
   toNonNegInt
 } from './index.ts'
-
-function getTableColumns(db: SqliteReader, table: string): Set<string> {
-  const rows = db.all<{ name?: unknown }>(`PRAGMA table_info(${table})`)
-  return new Set(
-    rows
-      .map((r) => (typeof r.name === 'string' ? r.name : ''))
-      .filter((n) => n.length > 0)
-  )
-}
 
 function colOrNull(cols: Set<string>, alias: string, col: string, asName: string = col): string {
   return cols.has(col) ? `${alias}.${col} AS ${asName}` : `NULL AS ${asName}`
@@ -40,99 +24,28 @@ export const hermesAdapter: UsageAdapter = {
   label: PROVIDER_LABELS.hermes,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
-    const allRecords: UsageRecord[] = []
-    const cachedBuckets: AggregatedBucket[] = []
-    const updatedCacheEntries: Record<string, CachedFileEntry> = {}
-    const activeFileKeys: string[] = []
-    const pathHealth: SourcePathHealth[] = []
-    const warnings: string[] = []
-    const seenSessionIds = new Set<string>()
-    const platform = ctx.platform as NodeJS.Platform
-
-    const candidatesByCanon = new Map<
-      string,
-      { dbPath: string; src: (typeof ctx.sources)[number] }
-    >()
-
-    for (const src of ctx.sources) {
-      if (!src.exists) {
-        pathHealth.push({
-          id: src.id,
-          path: src.path,
-          label: src.label,
-          env: src.env,
-          origin: src.origin,
-          exists: false,
-          custom: src.custom,
-          fileCount: 0
-        })
-        continue
-      }
-
-      const dbPath = resolveSqliteDbPath(src.path, 'state.db')
-      pathHealth.push({
-        id: src.id,
-        path: src.path,
-        label: src.label,
-        env: src.env,
-        origin: src.origin,
-        exists: true,
-        custom: src.custom,
-        fileCount: dbPath ? 1 : 0
-      })
-
-      if (dbPath) {
-        const canon = canonicalizeFilePath(dbPath, platform)
-        if (!candidatesByCanon.has(canon)) {
-          candidatesByCanon.set(canon, { dbPath, src })
-        }
-      }
-    }
-
-    let sqliteUnavailable = false
-
-    for (const [canon, { dbPath, src }] of candidatesByCanon.entries()) {
-      let stat: fs.Stats
-      try {
-        stat = fs.statSync(dbPath)
-      } catch {
-        continue
-      }
-      const { walMtimeMs, walSize } = readWalStats(dbPath)
-      const cacheKey = `hermes::${canon}`
-      activeFileKeys.push(cacheKey)
-      const cached = ctx.cache[cacheKey]
-      if (
-        cached &&
-        cached.mtimeMs === stat.mtimeMs &&
-        cached.size === stat.size &&
-        (cached.walMtimeMs ?? 0) === walMtimeMs &&
-        (cached.walSize ?? 0) === walSize
-      ) {
-        cachedBuckets.push(...cached.buckets)
-        for (const b of cached.buckets) {
-          for (const sid of b.sessionIds) seenSessionIds.add(sid)
-        }
-        for (const w of cached.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        continue
-      }
-
-      if (sqliteUnavailable) continue
-
-      try {
+    return scanSingleFileSources({
+      provider: 'hermes',
+      ctx,
+      includeWal: true,
+      discoverFiles: (src) => {
+        const dbPath = resolveSqliteDbPath(src.path, 'state.db')
+        return dbPath ? [dbPath] : []
+      },
+      parseFile: async ({ src, filePath, stat }) => {
         const dbRecords: UsageRecord[] = []
         const dbSessions = new Set<string>()
         const coveredByModelUsage = new Set<string>()
 
-        await withReadOnlySqlite(dbPath, (db) => {
+        await withReadOnlySqlite(filePath, (db) => {
           const hasModelUsage = db.hasTable('session_model_usage')
           const hasSessions = db.hasTable('sessions')
           const sessionCols = hasSessions ? getTableColumns(db, 'sessions') : new Set<string>()
 
           if (hasModelUsage) {
             const uCols = getTableColumns(db, 'session_model_usage')
+            const canJoinSessions =
+              hasSessions && sessionCols.has('id') && uCols.has('session_id')
             const selectParts = [
               colOrNull(uCols, 'u', 'session_id'),
               colOrNull(uCols, 'u', 'model'),
@@ -140,7 +53,6 @@ export const hermesAdapter: UsageAdapter = {
               colOrNull(uCols, 'u', 'billing_provider'),
               colOrNull(uCols, 'u', 'billing_base_url'),
               colOrNull(uCols, 'u', 'billing_mode'),
-              colOrNull(uCols, 'u', 'api_call_count'),
               colOrNull(uCols, 'u', 'input_tokens'),
               colOrNull(uCols, 'u', 'output_tokens'),
               colOrNull(uCols, 'u', 'cache_read_tokens'),
@@ -148,7 +60,7 @@ export const hermesAdapter: UsageAdapter = {
               colOrNull(uCols, 'u', 'reasoning_tokens'),
               colOrNull(uCols, 'u', 'first_seen'),
               colOrNull(uCols, 'u', 'last_seen'),
-              ...(hasSessions
+              ...(canJoinSessions
                 ? [
                     colOrNull(sessionCols, 's', 'parent_session_id'),
                     colOrNull(sessionCols, 's', 'cwd'),
@@ -158,7 +70,7 @@ export const hermesAdapter: UsageAdapter = {
                   ]
                 : [])
             ]
-            const fromClause = hasSessions
+            const fromClause = canJoinSessions
               ? 'FROM session_model_usage u LEFT JOIN sessions s ON s.id = u.session_id'
               : 'FROM session_model_usage u'
 
@@ -188,26 +100,22 @@ export const hermesAdapter: UsageAdapter = {
               const sessionId = nonEmptyString(row.session_id)
               if (!sessionId) continue
 
+              const rawOutput = toNonNegInt(row.output_tokens)
+              const reasoningTokens = toNonNegInt(row.reasoning_tokens)
+              const counts = {
+                inputTokens: toNonNegInt(row.input_tokens),
+                cacheReadTokens: toNonNegInt(row.cache_read_tokens),
+                cacheWriteTokens: toNonNegInt(row.cache_write_tokens),
+                outputTokens: Math.max(0, rawOutput - reasoningTokens),
+                reasoningTokens
+              }
+              if (!hasAnyTokens(counts)) {
+                continue
+              }
+
               const task = typeof row.task === 'string' ? row.task.trim() : ''
               if (task === '') {
                 coveredByModelUsage.add(sessionId)
-              }
-
-              const inputTokens = toNonNegInt(row.input_tokens)
-              const rawOutput = toNonNegInt(row.output_tokens)
-              const cacheReadTokens = toNonNegInt(row.cache_read_tokens)
-              const cacheWriteTokens = toNonNegInt(row.cache_write_tokens)
-              const reasoningTokens = toNonNegInt(row.reasoning_tokens)
-              const outputTokens = Math.max(0, rawOutput - reasoningTokens)
-              if (
-                inputTokens +
-                  cacheReadTokens +
-                  cacheWriteTokens +
-                  outputTokens +
-                  reasoningTokens ===
-                0
-              ) {
-                continue
               }
 
               const model = nonEmptyString(row.model) ?? 'hermes-unknown'
@@ -215,8 +123,8 @@ export const hermesAdapter: UsageAdapter = {
               const billingBaseUrl = nonEmptyString(row.billing_base_url) ?? ''
               const billingMode = nonEmptyString(row.billing_mode) ?? ''
               const workspacePath = nonEmptyString(row.cwd)
-              const timestampMs = parseTimestampMs(
-                row.last_seen ?? row.first_seen ?? row.last_activity_at ?? row.started_at,
+              const timestampMs = parseFirstTimestampMs(
+                [row.last_seen, row.first_seen, row.last_activity_at, row.started_at],
                 stat.mtimeMs
               )
 
@@ -234,11 +142,7 @@ export const hermesAdapter: UsageAdapter = {
                 branch: nonEmptyString(row.git_branch),
                 model,
                 timestampMs,
-                inputTokens,
-                cacheReadTokens,
-                cacheWriteTokens,
-                outputTokens,
-                reasoningTokens,
+                ...counts,
                 granularity: 'turn',
                 dedupKey: `hermes:${sessionId}:${model}:${task}:${billingProvider}:${billingBaseUrl}:${billingMode}:${idx}`
               })
@@ -250,7 +154,8 @@ export const hermesAdapter: UsageAdapter = {
             (sessionCols.has('input_tokens') ||
               sessionCols.has('output_tokens') ||
               sessionCols.has('cache_read_tokens') ||
-              sessionCols.has('cache_write_tokens'))
+              sessionCols.has('cache_write_tokens') ||
+              sessionCols.has('reasoning_tokens'))
           ) {
             const selectParts = [
               colOrNull(sessionCols, 's', 'id'),
@@ -270,7 +175,8 @@ export const hermesAdapter: UsageAdapter = {
               'input_tokens',
               'output_tokens',
               'cache_read_tokens',
-              'cache_write_tokens'
+              'cache_write_tokens',
+              'reasoning_tokens'
             ]
               .filter((c) => sessionCols.has(c))
               .map((c) => `COALESCE(s.${c}, 0)`)
@@ -295,27 +201,23 @@ export const hermesAdapter: UsageAdapter = {
               const sessionId = nonEmptyString(row.id)
               if (!sessionId || coveredByModelUsage.has(sessionId)) continue
 
-              const inputTokens = toNonNegInt(row.input_tokens)
               const rawOutput = toNonNegInt(row.output_tokens)
-              const cacheReadTokens = toNonNegInt(row.cache_read_tokens)
-              const cacheWriteTokens = toNonNegInt(row.cache_write_tokens)
               const reasoningTokens = toNonNegInt(row.reasoning_tokens)
-              const outputTokens = Math.max(0, rawOutput - reasoningTokens)
-              if (
-                inputTokens +
-                  cacheReadTokens +
-                  cacheWriteTokens +
-                  outputTokens +
-                  reasoningTokens ===
-                0
-              ) {
+              const counts = {
+                inputTokens: toNonNegInt(row.input_tokens),
+                cacheReadTokens: toNonNegInt(row.cache_read_tokens),
+                cacheWriteTokens: toNonNegInt(row.cache_write_tokens),
+                outputTokens: Math.max(0, rawOutput - reasoningTokens),
+                reasoningTokens
+              }
+              if (!hasAnyTokens(counts)) {
                 continue
               }
 
               const model = nonEmptyString(row.model) ?? 'hermes-unknown'
               const workspacePath = nonEmptyString(row.cwd)
-              const timestampMs = parseTimestampMs(
-                row.last_activity_at ?? row.started_at,
+              const timestampMs = parseFirstTimestampMs(
+                [row.last_activity_at, row.started_at],
                 stat.mtimeMs
               )
 
@@ -333,11 +235,7 @@ export const hermesAdapter: UsageAdapter = {
                 branch: nonEmptyString(row.git_branch),
                 model,
                 timestampMs,
-                inputTokens,
-                cacheReadTokens,
-                cacheWriteTokens,
-                outputTokens,
-                reasoningTokens,
+                ...counts,
                 granularity: 'turn',
                 dedupKey: `hermes:${sessionId}:${model}`
               })
@@ -345,39 +243,12 @@ export const hermesAdapter: UsageAdapter = {
           }
         })
 
-        allRecords.push(...dbRecords)
-        for (const sid of dbSessions) seenSessionIds.add(sid)
-        updatedCacheEntries[cacheKey] = {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          walMtimeMs,
-          walSize,
-          sessionCount: dbSessions.size,
-          buckets: recordsToCompactBuckets(dbRecords, { splitBySession: true }),
+        return {
+          records: dbRecords,
+          sessionIds: dbSessions,
           warnings: []
         }
-      } catch (err) {
-        if (err instanceof SqliteBackendUnavailableError) {
-          if (!warnings.includes(err.message)) warnings.push(err.message)
-          sqliteUnavailable = true
-          continue
-        }
-        warnings.push(
-          `Hermes Agent DB parse failed (${path.basename(dbPath)}): ${err instanceof Error ? err.message : String(err)}`
-        )
       }
-    }
-
-    return {
-      provider: 'hermes',
-      records: allRecords,
-      cachedBuckets,
-      updatedCacheEntries,
-      activeFileKeys,
-      pathHealth,
-      fileCount: candidatesByCanon.size,
-      sessionCount: seenSessionIds.size,
-      warnings
-    }
+    })
   }
 }

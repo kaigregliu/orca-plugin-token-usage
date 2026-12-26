@@ -1,26 +1,25 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import { PROVIDER_LABELS } from '../providers.ts'
-import { SqliteBackendUnavailableError, withReadOnlySqlite } from '../sqlite.ts'
-import type {
-  AggregatedBucket,
-  SourcePathHealth,
-  UsageRecord
-} from '../types.ts'
+import { withReadOnlySqlite } from '../sqlite.ts'
+import type { TokenCounts, UsageRecord } from '../types.ts'
 import {
   type AdapterScanContext,
   type AdapterScanResult,
-  type CachedFileEntry,
   type UsageAdapter,
   canonicalizeFilePath,
+  getTableColumns,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
-  parseTimestampMs,
-  readWalStats,
-  recordsToCompactBuckets,
+  normalizeInclusiveUsage,
+  parseFirstTimestampMs,
   resolveSqliteDbPath,
+  scanSingleFileSources,
   toNonNegInt
 } from './index.ts'
+
+function colOrNull(cols: Set<string>, alias: string, col: string, asName: string = col): string {
+  return cols.has(col) ? `${alias}.${col} AS ${asName}` : `NULL AS ${asName}`
+}
 
 export function decomposeZCodeTokens(raw: {
   inputTokens: unknown
@@ -30,42 +29,19 @@ export function decomposeZCodeTokens(raw: {
   cacheWriteTokens: unknown
   computedTotalTokens: unknown
   providerTotalTokens?: unknown
-}): {
-  inputTokens: number
-  cacheReadTokens: number
-  cacheWriteTokens: number
-  outputTokens: number
-  reasoningTokens: number
-} {
-  const rawInput = toNonNegInt(raw.inputTokens)
-  const rawOutput = toNonNegInt(raw.outputTokens)
-  const reasoningTokens = toNonNegInt(raw.reasoningTokens)
-  const cacheReadTokens = toNonNegInt(raw.cacheReadTokens)
-  const cacheWriteTokens = toNonNegInt(raw.cacheWriteTokens)
+}): TokenCounts {
   const computedTotal =
     toNonNegInt(raw.computedTotalTokens) || toNonNegInt(raw.providerTotalTokens)
 
-  const totalMatchesRawSum =
-    computedTotal > 0 && Math.abs(rawInput + rawOutput - computedTotal) <= 2
-
-  const inputTokens =
-    rawInput >= cacheReadTokens + cacheWriteTokens &&
-    (computedTotal === 0 || totalMatchesRawSum)
-      ? rawInput - cacheReadTokens - cacheWriteTokens
-      : rawInput
-
-  const outputTokens =
-    reasoningTokens > 0 && rawOutput >= reasoningTokens && totalMatchesRawSum
-      ? rawOutput - reasoningTokens
-      : rawOutput
-
-  return {
-    inputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    outputTokens,
-    reasoningTokens
-  }
+  return normalizeInclusiveUsage({
+    inputTokens: toNonNegInt(raw.inputTokens),
+    outputTokens: toNonNegInt(raw.outputTokens),
+    cacheReadTokens: toNonNegInt(raw.cacheReadTokens),
+    cacheWriteTokens: toNonNegInt(raw.cacheWriteTokens),
+    reasoningTokens: toNonNegInt(raw.reasoningTokens),
+    totalTokens: computedTotal,
+    assumeInclusiveWhenTotalMissing: true
+  })
 }
 
 export const zcodeAdapter: UsageAdapter = {
@@ -73,111 +49,72 @@ export const zcodeAdapter: UsageAdapter = {
   label: PROVIDER_LABELS.zcode,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
-    const allRecords: UsageRecord[] = []
-    const cachedBuckets: AggregatedBucket[] = []
-    const updatedCacheEntries: Record<string, CachedFileEntry> = {}
-    const activeFileKeys: string[] = []
-    const pathHealth: SourcePathHealth[] = []
-    const warnings: string[] = []
-    const seenSessionIds = new Set<string>()
     const platform = ctx.platform as NodeJS.Platform
-
-    const candidatesByCanon = new Map<
-      string,
-      { dbPath: string; src: (typeof ctx.sources)[number] }
-    >()
-
+    const resolvedDbBySourcePath = new Map<string, string | null>()
+    const distinctDbCanonPaths = new Set<string>()
     for (const src of ctx.sources) {
-      if (!src.exists) {
-        pathHealth.push({
-          id: src.id,
-          path: src.path,
-          label: src.label,
-          env: src.env,
-          origin: src.origin,
-          exists: false,
-          custom: src.custom,
-          fileCount: 0
-        })
-        continue
+      if (!src.exists) continue
+      let dbPath = resolvedDbBySourcePath.get(src.path)
+      if (dbPath === undefined) {
+        dbPath = resolveSqliteDbPath(src.path, 'db.sqlite')
+        resolvedDbBySourcePath.set(src.path, dbPath)
       }
-
-      const dbPath = resolveSqliteDbPath(src.path, 'db.sqlite')
-      pathHealth.push({
-        id: src.id,
-        path: src.path,
-        label: src.label,
-        env: src.env,
-        origin: src.origin,
-        exists: true,
-        custom: src.custom,
-        fileCount: dbPath ? 1 : 0
-      })
-
       if (dbPath) {
-        const canon = canonicalizeFilePath(dbPath, platform)
-        if (!candidatesByCanon.has(canon)) {
-          candidatesByCanon.set(canon, { dbPath, src })
-        }
+        distinctDbCanonPaths.add(canonicalizeFilePath(dbPath, platform))
       }
     }
+    const scopeDedupByPath = distinctDbCanonPaths.size > 1
 
-    let sqliteUnavailable = false
-
-    for (const [canon, { dbPath, src }] of candidatesByCanon.entries()) {
-      let stat: fs.Stats
-      try {
-        stat = fs.statSync(dbPath)
-      } catch {
-        continue
-      }
-      const { walMtimeMs, walSize } = readWalStats(dbPath)
-      const cacheKey = `zcode::${canon}`
-      activeFileKeys.push(cacheKey)
-      const cached = ctx.cache[cacheKey]
-      if (
-        cached &&
-        cached.mtimeMs === stat.mtimeMs &&
-        cached.size === stat.size &&
-        (cached.walMtimeMs ?? 0) === walMtimeMs &&
-        (cached.walSize ?? 0) === walSize
-      ) {
-        cachedBuckets.push(...cached.buckets)
-        for (const b of cached.buckets) {
-          for (const sid of b.sessionIds) seenSessionIds.add(sid)
-        }
-        for (const w of cached.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        continue
-      }
-
-      if (sqliteUnavailable) continue
-
-      try {
+    return scanSingleFileSources({
+      provider: 'zcode',
+      ctx,
+      includeWal: true,
+      discoverFiles: (src) => {
+        const dbPath =
+          resolvedDbBySourcePath.get(src.path) ?? resolveSqliteDbPath(src.path, 'db.sqlite')
+        return dbPath ? [dbPath] : []
+      },
+      parseFile: async ({ src, filePath, canonPath, stat }) => {
         const dbRecords: UsageRecord[] = []
         const dbSessions = new Set<string>()
 
-        await withReadOnlySqlite(dbPath, (db) => {
+        await withReadOnlySqlite(filePath, (db) => {
           if (!db.hasTable('model_usage')) return
+          const mCols = getTableColumns(db, 'model_usage')
           const hasSession = db.hasTable('session')
-          const sql = hasSession
-            ? `SELECT
-                m.id, m.session_id, m.turn_id, m.provider_id, m.model_id,
-                m.started_at, m.completed_at,
-                m.input_tokens, m.output_tokens, m.reasoning_tokens,
-                m.cache_creation_input_tokens, m.cache_read_input_tokens,
-                m.provider_total_tokens, m.computed_total_tokens,
-                s.parent_id, s.directory, s.owner_project_path
-              FROM model_usage m
-              LEFT JOIN session s ON s.id = m.session_id`
-            : `SELECT
-                m.id, m.session_id, m.turn_id, m.provider_id, m.model_id,
-                m.started_at, m.completed_at,
-                m.input_tokens, m.output_tokens, m.reasoning_tokens,
-                m.cache_creation_input_tokens, m.cache_read_input_tokens,
-                m.provider_total_tokens, m.computed_total_tokens
-              FROM model_usage m`
+          const sCols = hasSession ? getTableColumns(db, 'session') : new Set<string>()
+          const canJoinSession = hasSession && sCols.has('id') && mCols.has('session_id')
+
+          const selectParts = [
+            colOrNull(mCols, 'm', 'id'),
+            colOrNull(mCols, 'm', 'session_id'),
+            colOrNull(mCols, 'm', 'turn_id'),
+            colOrNull(mCols, 'm', 'provider_id'),
+            colOrNull(mCols, 'm', 'model_id'),
+            colOrNull(mCols, 'm', 'started_at'),
+            colOrNull(mCols, 'm', 'completed_at'),
+            colOrNull(mCols, 'm', 'updated_at'),
+            colOrNull(mCols, 'm', 'created_at'),
+            colOrNull(mCols, 'm', 'timestamp'),
+            colOrNull(mCols, 'm', 'ts'),
+            colOrNull(mCols, 'm', 'input_tokens'),
+            colOrNull(mCols, 'm', 'output_tokens'),
+            colOrNull(mCols, 'm', 'reasoning_tokens'),
+            colOrNull(mCols, 'm', 'cache_creation_input_tokens'),
+            colOrNull(mCols, 'm', 'cache_read_input_tokens'),
+            colOrNull(mCols, 'm', 'provider_total_tokens'),
+            colOrNull(mCols, 'm', 'computed_total_tokens'),
+            ...(canJoinSession
+              ? [
+                  colOrNull(sCols, 's', 'parent_id'),
+                  colOrNull(sCols, 's', 'directory'),
+                  colOrNull(sCols, 's', 'owner_project_path')
+                ]
+              : ['NULL AS parent_id', 'NULL AS directory', 'NULL AS owner_project_path'])
+          ]
+          const fromClause = canJoinSession
+            ? 'FROM model_usage m LEFT JOIN session s ON s.id = m.session_id'
+            : 'FROM model_usage m'
 
           const rows = db.all<{
             id?: unknown
@@ -187,6 +124,10 @@ export const zcodeAdapter: UsageAdapter = {
             model_id?: unknown
             started_at?: unknown
             completed_at?: unknown
+            updated_at?: unknown
+            created_at?: unknown
+            timestamp?: unknown
+            ts?: unknown
             input_tokens?: unknown
             output_tokens?: unknown
             reasoning_tokens?: unknown
@@ -197,7 +138,7 @@ export const zcodeAdapter: UsageAdapter = {
             parent_id?: unknown
             directory?: unknown
             owner_project_path?: unknown
-          }>(sql)
+          }>(`SELECT ${selectParts.join(', ')} ${fromClause}`)
 
           for (let i = 0; i < rows.length; i++) {
             const row = rows[i]!
@@ -210,28 +151,21 @@ export const zcodeAdapter: UsageAdapter = {
               computedTotalTokens: row.computed_total_tokens,
               providerTotalTokens: row.provider_total_tokens
             })
-            if (
-              counts.inputTokens +
-                counts.cacheReadTokens +
-                counts.cacheWriteTokens +
-                counts.outputTokens +
-                counts.reasoningTokens ===
-              0
-            ) {
+            if (!hasAnyTokens(counts)) {
               continue
             }
 
             const rowId =
               nonEmptyString(row.id) ??
-              (typeof row.id === 'number' ? String(row.id) : undefined) ??
+              (typeof row.id === 'number' && Number.isFinite(row.id) ? String(row.id) : undefined) ??
               nonEmptyString(row.turn_id) ??
               `row-${i}`
             const sessionId = nonEmptyString(row.session_id) ?? `zcode-${rowId}`
             const workspacePath =
               nonEmptyString(row.owner_project_path) ?? nonEmptyString(row.directory)
             const model = nonEmptyString(row.model_id) ?? 'zcode-unknown'
-            const timestampMs = parseTimestampMs(
-              row.completed_at ?? row.started_at,
+            const timestampMs = parseFirstTimestampMs(
+              [row.completed_at, row.updated_at, row.created_at, row.started_at, row.timestamp, row.ts],
               stat.mtimeMs
             )
 
@@ -250,44 +184,20 @@ export const zcodeAdapter: UsageAdapter = {
               timestampMs,
               ...counts,
               granularity: 'turn',
-              dedupKey: `zcode:${rowId}`
+              dedupKey:
+                scopeDedupByPath || src.env !== 'native'
+                  ? `zcode:${canonPath}:${rowId}`
+                  : `zcode:${rowId}`
             })
           }
         })
 
-        allRecords.push(...dbRecords)
-        for (const sid of dbSessions) seenSessionIds.add(sid)
-        updatedCacheEntries[cacheKey] = {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          walMtimeMs,
-          walSize,
-          sessionCount: dbSessions.size,
-          buckets: recordsToCompactBuckets(dbRecords, { splitBySession: true }),
+        return {
+          records: dbRecords,
+          sessionIds: dbSessions,
           warnings: []
         }
-      } catch (err) {
-        if (err instanceof SqliteBackendUnavailableError) {
-          if (!warnings.includes(err.message)) warnings.push(err.message)
-          sqliteUnavailable = true
-          continue
-        }
-        warnings.push(
-          `GLM / ZCode DB parse failed (${path.basename(dbPath)}): ${err instanceof Error ? err.message : String(err)}`
-        )
       }
-    }
-
-    return {
-      provider: 'zcode',
-      records: allRecords,
-      cachedBuckets,
-      updatedCacheEntries,
-      activeFileKeys,
-      pathHealth,
-      fileCount: candidatesByCanon.size,
-      sessionCount: seenSessionIds.size,
-      warnings
-    }
+    })
   }
 }
