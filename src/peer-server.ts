@@ -209,9 +209,6 @@ export class PeerHttpServer {
       const cancel = () => finish(false)
       this.cancelPendingRetry = cancel
       const timer = setTimeout(() => finish(true), delayMs)
-      if (typeof timer.unref === 'function') {
-        timer.unref()
-      }
     })
   }
 

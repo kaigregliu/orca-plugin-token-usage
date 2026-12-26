@@ -1191,6 +1191,108 @@ describe('Core audit regression pins', () => {
         ocAfterMigrate.records.filter((r) => r.dedupKey.includes('msg-leg-1')).length,
         1
       )
+
+      // 4. OpenCode transient legacy JSON read failure during DB migration must NOT commit root cache
+      const ocRoot2 = path.join(tmpDir, 'opencode-transient')
+      const msgDir2 = path.join(ocRoot2, 'storage', 'message', 'ses-t')
+      fs.mkdirSync(msgDir2, { recursive: true })
+      const dbPath2 = path.join(ocRoot2, 'opencode.db')
+      const initDb2 = new DatabaseSync(dbPath2)
+      initDb2.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      `)
+      initDb2.close()
+
+      const msgFile2 = path.join(msgDir2, 'msg-t-1.json')
+      const validLegacyJson = JSON.stringify({
+        id: 'msg-t-1',
+        sessionID: 'ses-t',
+        role: 'assistant',
+        modelID: 'claude-sonnet-4',
+        time: { created: 1798120000000 },
+        tokens: { input: 300, output: 50 }
+      })
+      fs.writeFileSync(msgFile2, validLegacyJson)
+      const ocSrc2 = {
+        id: 'oc-2',
+        provider: 'opencode' as const,
+        path: ocRoot2,
+        label: 'OpenCode Transient',
+        origin: 'external' as const,
+        env: 'native',
+        custom: false,
+        exists: true
+      }
+
+      const tCold = await opencodeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [ocSrc2],
+        cache: {}
+      })
+      assert.equal(tCold.records.length, 1)
+
+      // Migrate msg-t-1 into SQLite while legacy JSON temporarily throws on JSON.parse (simulated via invalid JSON with same stat mtime/size restored after)
+      const origStat = fs.statSync(msgFile2)
+      const migDb = new DatabaseSync(dbPath2)
+      migDb.exec(
+        `INSERT INTO message (id, session_id, time_created, data) VALUES ('msg-t-1', 'ses-t', 1798120000000, '${JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4', tokens: { input: 300, output: 50 } })}');`
+      )
+      migDb.close()
+
+      // Simulate transient read failure on msgFile2 during migration scan
+      const origReadFileSync = fs.readFileSync
+      let failOnce = true
+      ;(fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = ((
+        p: fs.PathOrFileDescriptor,
+        opts?: unknown
+      ) => {
+        if (failOnce && typeof p === 'string' && path.resolve(p) === path.resolve(msgFile2)) {
+          throw new Error('EBUSY simulated transient read failure')
+        }
+        return origReadFileSync(p, opts as never)
+      }) as typeof fs.readFileSync
+
+      let tDuringFail: Awaited<ReturnType<typeof opencodeAdapter.scan>>
+      try {
+        tDuringFail = await opencodeAdapter.scan({
+          machineId: 'm1',
+          platform: process.platform,
+          sources: [ocSrc2],
+          cache: tCold.updatedCacheEntries
+        })
+      } finally {
+        failOnce = false
+        ;(fs as unknown as { readFileSync: typeof fs.readFileSync }).readFileSync = origReadFileSync
+      }
+
+      // Root key must NOT have been committed during the failed scan
+      assert.equal(
+        Object.keys(tDuringFail.updatedCacheEntries).some((k) =>
+          k.startsWith('opencode-leg-root::')
+        ),
+        false
+      )
+
+      // Next scan with transient error cleared must revalidate msg-t-1 and emit zero legacy duplicates
+      const cacheAfterFail = Object.fromEntries(
+        tDuringFail.activeFileKeys.map((k) => [
+          k,
+          tDuringFail.updatedCacheEntries[k] ?? tCold.updatedCacheEntries[k]!
+        ])
+      )
+      assert.equal(origStat.size, fs.statSync(msgFile2).size)
+      const tRecovered = await opencodeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [ocSrc2],
+        cache: cacheAfterFail
+      })
+      const sesTCount = tRecovered.cachedBuckets.filter((b) =>
+        b.sessionIds.includes('ses-t')
+      ).length
+      assert.equal(sesTCount, 1)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

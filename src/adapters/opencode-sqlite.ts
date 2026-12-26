@@ -484,6 +484,7 @@ export function createOpenCodeLikeAdapter(config: {
           try {
             stat = fs.statSync(msgPath)
           } catch {
+            rootReadHadError = true
             continue
           }
 
@@ -591,7 +592,8 @@ export function createOpenCodeLikeAdapter(config: {
               warnings: []
             }
           } catch {
-            // Skip unreadable or malformed legacy message JSON
+            // Skip unreadable or malformed legacy message JSON, and defer root commit so next scan revalidates
+            rootReadHadError = true
           }
         }
 
