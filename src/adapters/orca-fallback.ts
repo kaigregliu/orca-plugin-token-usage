@@ -3,7 +3,6 @@ import { normalizePathKey } from '../paths.ts'
 import { AGENT_TO_LOCAL_PROVIDER } from '../providers.ts'
 import type {
   AggregatedBucket,
-  LocalProviderId,
   SourceStatus,
   UsageRecord
 } from '../types.ts'
@@ -159,6 +158,7 @@ export function enrichBucketsWithOrca(
     let projectName = b.projectName
     let branch = b.branch
     let workspacePath = b.workspacePath
+    let matchedByWorkspaceId = false
 
     // Buckets arriving from adapters are split per-session (sessionIds.length === 1).
     // Only mark a bucket as origin='orca' when every session in the bucket matches Orca,
@@ -175,6 +175,7 @@ export function enrichBucketsWithOrca(
         if (first.workspaceId) {
           const ws = enrichment.workspacesById.get(first.workspaceId)
           if (ws) {
+            matchedByWorkspaceId = true
             projectName = ws.projectName
             if (!branch && ws.branch) branch = ws.branch
             if (!workspacePath && ws.path) workspacePath = ws.path
@@ -184,10 +185,13 @@ export function enrichBucketsWithOrca(
     }
 
     // Enrich projectName / branch by matching workspacePath against Orca workspaces
-    const wsByPath = matchWorkspaceByPath(workspacePath, enrichment, platform)
-    if (wsByPath) {
-      projectName = wsByPath.projectName
-      if (!branch && wsByPath.branch) branch = wsByPath.branch
+    // without overriding an exact workspaceId match.
+    if (!matchedByWorkspaceId) {
+      const wsByPath = matchWorkspaceByPath(workspacePath, enrichment, platform)
+      if (wsByPath) {
+        projectName = wsByPath.projectName
+        if (!branch && wsByPath.branch) branch = wsByPath.branch
+      }
     }
 
     const { branch: _prevBranch, workspacePath: _prevWs, ...rest } = b
@@ -204,7 +208,6 @@ export function enrichBucketsWithOrca(
 export function buildOrcaFallbackBuckets(options: {
   enrichment: OrcaEnrichmentData
   coveredSessionIds: Set<string>
-  enabledLocalProviders?: Set<LocalProviderId>
   machineId: string
   platform: string
 }): { buckets: AggregatedBucket[]; sourceStatus: SourceStatus } {

@@ -26,7 +26,11 @@ export function toStrictJson(value: unknown): JsonValue {
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => toStrictJson(item))
+    const out: JsonValue[] = new Array(value.length)
+    for (let i = 0; i < value.length; i++) {
+      out[i] = i in value ? toStrictJson(value[i]) : null
+    }
+    return out
   }
 
   if (value instanceof Date) {
@@ -42,7 +46,17 @@ export function toStrictJson(value: unknown): JsonValue {
       if (pt === 'undefined' || pt === 'function' || pt === 'symbol') {
         continue
       }
-      out[key] = toStrictJson(prop)
+      const clean = toStrictJson(prop)
+      if (key === '__proto__') {
+        Object.defineProperty(out, key, {
+          value: clean,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        })
+      } else {
+        out[key] = clean
+      }
     }
     return out
   }

@@ -1,5 +1,5 @@
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { buildPeerUsageResponse } from '../aggregator.ts'
+import { PLUGIN_VERSION, buildPeerUsageResponse } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
 import { PEER_TOKEN_MISMATCH_ERROR } from '../peer-client.ts'
 import { PeerHttpServer } from '../peer-server.ts'
@@ -432,7 +432,7 @@ describe('Token Usage Orca Worker integration', () => {
         machineId: 'mac-mini-sync-test',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.6',
+        version: PLUGIN_VERSION,
         providers: ['codex'],
         lastScanAt: nowMs
       }),
@@ -565,7 +565,7 @@ describe('Token Usage Orca Worker integration', () => {
         machineId: 'win-13600kf-test',
         alias: '13600KF',
         platform: 'win32',
-        version: '0.1.6',
+        version: PLUGIN_VERSION,
         providers: ['antigravity'],
         lastScanAt: nowMs
       }),

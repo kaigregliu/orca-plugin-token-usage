@@ -288,26 +288,47 @@ export function cloneDefaultPricing(): PricingTable {
   return out
 }
 
+const FORBIDDEN_PRICING_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function parsePricingRate(x: unknown, fallback: number): number {
+  if (typeof x === 'number') {
+    return Number.isFinite(x) && x >= 0 ? x : fallback
+  }
+  if (typeof x === 'string') {
+    const trimmed = x.trim()
+    if (!trimmed) return fallback
+    const n = Number(trimmed)
+    return Number.isFinite(n) && n >= 0 ? n : fallback
+  }
+  return fallback
+}
+
 export function sanitizePricingTable(raw: unknown): PricingTable {
   const base = cloneDefaultPricing()
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return base
   }
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const trimmed = key.trim()
-    if (!trimmed || !value || typeof value !== 'object' || Array.isArray(value)) continue
-    const v = value as Record<string, unknown>
-    const num = (x: unknown, fallback: number): number => {
-      const n = typeof x === 'number' ? x : Number(x)
-      return Number.isFinite(n) && n >= 0 ? n : fallback
+    const canonKey = key.trim().toLowerCase()
+    if (
+      !canonKey ||
+      FORBIDDEN_PRICING_KEYS.has(canonKey) ||
+      !value ||
+      typeof value !== 'object' ||
+      Array.isArray(value)
+    ) {
+      continue
     }
-    const existing = base[trimmed] ?? DEFAULT_PRICING_TABLE.default!
-    base[trimmed] = {
-      inputPer1M: num(v.inputPer1M, existing.inputPer1M),
-      cacheReadPer1M: num(v.cacheReadPer1M, existing.cacheReadPer1M),
-      cacheWritePer1M: num(v.cacheWritePer1M, existing.cacheWritePer1M),
-      outputPer1M: num(v.outputPer1M, existing.outputPer1M),
-      reasoningPer1M: num(v.reasoningPer1M, existing.reasoningPer1M)
+    const v = value as Record<string, unknown>
+    const existing = Object.hasOwn(base, canonKey)
+      ? base[canonKey]!
+      : DEFAULT_PRICING_TABLE.default!
+    base[canonKey] = {
+      inputPer1M: parsePricingRate(v.inputPer1M, existing.inputPer1M),
+      cacheReadPer1M: parsePricingRate(v.cacheReadPer1M, existing.cacheReadPer1M),
+      cacheWritePer1M: parsePricingRate(v.cacheWritePer1M, existing.cacheWritePer1M),
+      outputPer1M: parsePricingRate(v.outputPer1M, existing.outputPer1M),
+      reasoningPer1M: parsePricingRate(v.reasoningPer1M, existing.reasoningPer1M)
     }
   }
   return base
@@ -319,12 +340,14 @@ function escapeRegExp(s: string): string {
 
 function matchesModelKey(normModel: string, normKey: string): boolean {
   if (normModel === normKey) return true
-  const boundaryRe = new RegExp(`(^|[-_/.:\\s])${escapeRegExp(normKey)}($|[-_/.:\\s])`)
+  const escaped = escapeRegExp(normKey)
+  const boundaryRe = new RegExp(`(^|[-_/.:\\s])${escaped}($|[-_/.:\\s])`)
   if (boundaryRe.test(normModel)) return true
-  // Allow version suffixes directly attached to family names like "qwen3.8-flash" -> "qwen"
-  if (normKey.length >= 4 && normModel.startsWith(normKey)) {
-    const nextChar = normModel[normKey.length]
-    if (nextChar && /[0-9._:/-]/.test(nextChar)) return true
+  // Allow version suffixes directly attached to family names (with or without vendor prefix),
+  // e.g. "qwen3.8-flash" or "ollama/qwen3.8-flash" -> "qwen".
+  if (normKey.length >= 4) {
+    const attachedVersionRe = new RegExp(`(^|[-_/.:\\s])${escaped}[0-9._:/-]`)
+    if (attachedVersionRe.test(normModel)) return true
   }
   return false
 }
