@@ -10,7 +10,9 @@ import {
   reconcileSelectedMachine,
   savePeerServerWithOptionalToken
 } from '../../panel/panel-helpers.js'
+import { claudeAdapter } from '../adapters/claude.ts'
 import { clineAdapter } from '../adapters/cline-family.ts'
+import { codexAdapter } from '../adapters/codex.ts'
 import { dshAdapter } from '../adapters/dsh.ts'
 import {
   normalizeInclusiveUsage,
@@ -630,14 +632,14 @@ describe('Core audit regression pins', () => {
       // 2. DSH streaming .jsonl.zstd + Pass 2 warm cache hit when identity.id differs from filename
       const dshRoot = path.join(tmpDir, 'dsh')
       const sessDir = path.join(dshRoot, 'sessions')
-      const cacheDir = path.join(dshRoot, 'session_projcache')
+      const cacheDir = path.join(dshRoot, 'storages', 'session_projcache', 'sessions')
       fs.mkdirSync(sessDir, { recursive: true })
       fs.mkdirSync(cacheDir, { recursive: true })
 
       const jsonlLines = [
         JSON.stringify({
-          type: 'session_meta',
-          session_id: 'real-sess-id',
+          type: 'session',
+          id: 'real-sess-id',
           model: 'deepseek-v3',
           timestamp: 1798120000000
         }),
@@ -656,17 +658,26 @@ describe('Core audit regression pins', () => {
         })
       ].join('\n')
       fs.writeFileSync(
-        path.join(sessDir, 'real-sess-id.jsonl.zstd'),
+        path.join(sessDir, 'log-file-a.jsonl.zstd'),
         zlib.zstdCompressSync(Buffer.from(jsonlLines, 'utf8'))
       )
-      // Projcache file has DIFFERENT filename than identity.id ('real-sess-id')
+      // Projcache file has DIFFERENT filename than identity.id ('real-sess-id') and real DSH record schema
       fs.writeFileSync(
         path.join(cacheDir, 'alias-name.json'),
         JSON.stringify({
-          identity: { id: 'real-sess-id' },
-          usage: { inputTokens: 1000, outputTokens: 300 },
-          model: 'deepseek-v3',
-          updated_at: 1798120002000
+          record: {
+            identity: { id: 'real-sess-id' },
+            rows: {
+              tokenUsage: {
+                val: {
+                  totals: {
+                    inputTokens: 1000,
+                    outputTokens: 300
+                  }
+                }
+              }
+            }
+          }
         })
       )
 
@@ -686,6 +697,10 @@ describe('Core audit regression pins', () => {
         sources: [dshSource],
         cache: {}
       })
+      assert.equal(dshCold.fileCount, 2)
+      const dshCacheKeys = Object.keys(dshCold.updatedCacheEntries)
+      assert.ok(dshCacheKeys.some((k) => k.includes('session::')))
+      assert.ok(dshCacheKeys.some((k) => k.includes('projcache::')))
       assert.equal(dshCold.records.length, 1)
       assert.equal(dshCold.records[0]!.inputTokens, 300) // 1000 - 600 - 100
       assert.equal(dshCold.records[0]!.outputTokens, 250) // 300 - 50
@@ -696,8 +711,150 @@ describe('Core audit regression pins', () => {
         sources: [dshSource],
         cache: dshCold.updatedCacheEntries
       })
+      assert.equal(dshWarm.fileCount, 2)
       assert.equal(dshWarm.records.length, 0)
       assert.equal(Object.keys(dshWarm.updatedCacheEntries).length, 0)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('Codex colliding basenames with distinct session_meta IDs preserve both files on cold and warm scans', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-codex-collide-'))
+    try {
+      const dir1 = path.join(tmpDir, 'day1')
+      const dir2 = path.join(tmpDir, 'day2')
+      fs.mkdirSync(dir1, { recursive: true })
+      fs.mkdirSync(dir2, { recursive: true })
+
+      const writeRollout = (dir: string, sid: string, inputTok: number) => {
+        const lines = [
+          JSON.stringify({
+            type: 'session_meta',
+            timestamp: '2026-12-25T10:00:00Z',
+            payload: { id: sid, cwd: '/repo/app' }
+          }),
+          JSON.stringify({
+            type: 'event_msg',
+            timestamp: '2026-12-25T10:01:00Z',
+            payload: {
+              type: 'token_count',
+              info: {
+                model: 'gpt-5',
+                last_token_usage: {
+                  input_tokens: inputTok,
+                  cached_input_tokens: 0,
+                  output_tokens: 50,
+                  reasoning_output_tokens: 0
+                }
+              }
+            }
+          })
+        ].join('\n')
+        fs.writeFileSync(path.join(dir, 'rollout-same.jsonl'), lines)
+      }
+      writeRollout(dir1, 'sess-A', 1000)
+      writeRollout(dir2, 'sess-B', 2000)
+
+      const discoveredPaths = [
+        {
+          id: 'codex-1',
+          provider: 'codex' as const,
+          path: tmpDir,
+          label: 'Codex',
+          origin: 'external' as const,
+          env: 'native',
+          custom: false,
+          exists: true
+        }
+      ]
+      const settings = {
+        machineAlias: 'Test',
+        enableAntigravity: false,
+        enableCodex: true,
+        enableKimi: false,
+        enableClaude: false,
+        disabledProviders: [],
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 120,
+        customPaths: [],
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeers: []
+      }
+
+      const cold = await runLocalScan({
+        machineId: 'm1',
+        platform: process.platform,
+        settings,
+        cache: {},
+        discoveredPaths,
+        adapters: [codexAdapter]
+      })
+      const warm = await runLocalScan({
+        machineId: 'm1',
+        platform: process.platform,
+        settings,
+        cache: cold.updatedCache,
+        discoveredPaths,
+        adapters: [codexAdapter]
+      })
+      assert.equal(cold.buckets.reduce((s, b) => s + b.inputTokens, 0), 3000)
+      assert.equal(warm.buckets.reduce((s, b) => s + b.inputTokens, 0), 3000)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('scanSingleFileSources deduplicates shared sessionCount across cached and fresh files', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-claude-sesscount-'))
+    try {
+      const writeClaude = (name: string, msgId: string) => {
+        fs.writeFileSync(
+          path.join(tmpDir, name),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: 'shared-sess',
+            timestamp: '2026-12-25T10:00:00Z',
+            message: {
+              id: msgId,
+              model: 'claude-sonnet-4',
+              usage: { input_tokens: 100, output_tokens: 20 }
+            }
+          }) + '\n'
+        )
+      }
+      writeClaude('main.jsonl', 'msg-1')
+      writeClaude('sidechain.jsonl', 'msg-2')
+
+      const src = {
+        id: 'claude-1',
+        provider: 'claude' as const,
+        path: tmpDir,
+        label: 'Claude',
+        origin: 'external' as const,
+        env: 'native',
+        custom: false,
+        exists: true
+      }
+      const cold = await claudeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [src],
+        cache: {}
+      })
+      assert.equal(cold.sessionCount, 1)
+
+      const warm = await claudeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [src],
+        cache: cold.updatedCacheEntries
+      })
+      assert.equal(warm.sessionCount, 1)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

@@ -32,6 +32,7 @@ function shortPathHash(canonPath: string): string {
 export async function parseCodexRolloutFile(options: {
   filePath: string
   canonPath?: string
+  scopeDedupByPath?: boolean
   origin: UsageOrigin
   machineId: string
   platform: string
@@ -130,9 +131,10 @@ export async function parseCodexRolloutFile(options: {
       const modelFromEvent = nonEmptyString(info.model) ?? currentModel
 
       ordinal++
-      const dedupFileScope = hasMetaSessionId
-        ? fallbackSessionId
-        : `${fallbackSessionId}:${filenamePathHash}`
+      const dedupFileScope =
+        options.scopeDedupByPath || !hasMetaSessionId
+          ? `${fallbackSessionId}:${filenamePathHash}`
+          : fallbackSessionId
       records.push({
         provider: 'codex',
         origin: options.origin,
@@ -167,14 +169,37 @@ export const codexAdapter: UsageAdapter = {
   label: PROVIDER_LABELS.codex,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
+    const platform = ctx.platform as NodeJS.Platform
+    const filesBySource = new Map<string, string[]>()
+    const seenCanon = new Set<string>()
+    const basenameCount = new Map<string, number>()
+
+    for (const src of ctx.sources) {
+      if (!src.exists) continue
+      const files = walkFiles(src.path, (name) => name.endsWith('.jsonl'))
+      filesBySource.set(src.id, files)
+      for (const f of files) {
+        const canon = canonicalizeFilePath(f, platform)
+        if (seenCanon.has(canon)) continue
+        seenCanon.add(canon)
+        const base = path.basename(f, '.jsonl')
+        basenameCount.set(base, (basenameCount.get(base) ?? 0) + 1)
+      }
+    }
+
     return scanSingleFileSources({
       provider: 'codex',
       ctx,
-      discoverFiles: (src) => walkFiles(src.path, (name) => name.endsWith('.jsonl')),
+      discoverFiles: (src) =>
+        filesBySource.get(src.id) ?? walkFiles(src.path, (name) => name.endsWith('.jsonl')),
       parseFile: async ({ src, filePath, canonPath, stat }) => {
+        const base = path.basename(filePath, '.jsonl')
+        const scopeDedupByPath =
+          (basenameCount.get(base) ?? 0) > 1 || src.env !== 'native'
         const parsed = await parseCodexRolloutFile({
           filePath,
           canonPath,
+          scopeDedupByPath,
           origin: src.origin,
           machineId: ctx.machineId,
           platform: ctx.platform,

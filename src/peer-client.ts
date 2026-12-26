@@ -755,7 +755,7 @@ export function resolveOrcaCliCandidates(
     } else {
       add(pathMod.join(dir, 'orca-ide'), true)
       const orcaInDir = pathMod.join(dir, 'orca')
-      if (orcaInDir !== '/usr/bin/orca') {
+      if (orcaInDir !== '/usr/bin/orca' && orcaInDir !== '/bin/orca') {
         add(orcaInDir, true)
       }
     }

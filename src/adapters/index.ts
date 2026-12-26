@@ -203,7 +203,7 @@ export function walkFiles(
   matchFile: (fileName: string, fullPath: string) => boolean,
   options?: { maxDepth?: number; matchDir?: (dirName: string, fullPath: string, depth: number) => boolean }
 ): string[] {
-  const maxDepth = options?.maxDepth ?? 8
+  const maxDepth = options?.maxDepth ?? Infinity
   const files: string[] = []
   let rootStat: fs.Stats
   try {
@@ -366,7 +366,6 @@ export async function scanSingleFileSources(options: {
   const seenCanon = new Set<string>()
   const seenSessions = new Set<string>()
   let fileCount = 0
-  let cachedSessionCount = 0
   let sqliteUnavailable = false
 
   for (const src of ctx.sources) {
@@ -413,7 +412,11 @@ export async function scanSingleFileSources(options: {
 
       if (cacheHit) {
         cachedBuckets.push(...cached!.buckets)
-        cachedSessionCount += cached!.sessionCount
+        for (const b of cached!.buckets) {
+          for (const sid of b.sessionIds) {
+            seenSessions.add(sid)
+          }
+        }
         for (const w of cached!.warnings) {
           if (!warnings.includes(w)) warnings.push(w)
         }
@@ -472,7 +475,7 @@ export async function scanSingleFileSources(options: {
     activeFileKeys,
     pathHealth,
     fileCount,
-    sessionCount: cachedSessionCount + seenSessions.size,
+    sessionCount: seenSessions.size,
     warnings
   }
 }

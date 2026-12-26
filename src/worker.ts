@@ -256,6 +256,8 @@ async function loadChunkedStorage(
   return { meta: metaRaw as Record<string, unknown>, chunks }
 }
 
+const chunkStorageWriteChains = new Map<string, Promise<void>>()
+
 async function saveChunkedStorage(
   storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>,
   metaKey: string,
@@ -263,28 +265,45 @@ async function saveChunkedStorage(
   chunks: JsonValue[],
   extraMeta: Record<string, unknown> = {}
 ): Promise<void> {
-  const prevMeta = parseChunkMeta(await storage.get(metaKey).catch(() => null))
-  const nextGen = (prevMeta?.gen ?? 0) + 1
+  const prev = chunkStorageWriteChains.get(metaKey) ?? Promise.resolve()
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      const prevMeta = parseChunkMeta(await storage.get(metaKey).catch(() => null))
+      const nextGen = (prevMeta?.gen ?? 0) + 1
 
-  // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer, then delete old chunks
-  await Promise.all(
-    chunks.map((chunk, i) => storage.set(`${chunkKeyPrefix}${nextGen}:${i}`, toStrictJson(chunk)))
-  )
-  await storage.set(
-    metaKey,
-    toStrictJson({
-      ...extraMeta,
-      gen: nextGen,
-      chunks: chunks.length
-    })
-  )
-
-  if (prevMeta) {
-    await Promise.all(
-      Array.from({ length: prevMeta.chunks }, (_, i) =>
-        storage.delete(`${chunkKeyPrefix}${prevMeta.gen}:${i}`).catch(() => {})
+      // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer, then delete old chunks
+      await Promise.all(
+        chunks.map((chunk, i) => storage.set(`${chunkKeyPrefix}${nextGen}:${i}`, toStrictJson(chunk)))
       )
-    )
+      await storage.set(
+        metaKey,
+        toStrictJson({
+          ...extraMeta,
+          gen: nextGen,
+          chunks: chunks.length
+        })
+      )
+
+      if (prevMeta) {
+        await Promise.all(
+          Array.from({ length: prevMeta.chunks }, (_, i) =>
+            storage.delete(`${chunkKeyPrefix}${prevMeta.gen}:${i}`).catch(() => {})
+          )
+        )
+      }
+    })
+  const tracked = run.then(
+    () => undefined,
+    () => undefined
+  )
+  chunkStorageWriteChains.set(metaKey, tracked)
+  try {
+    await run
+  } finally {
+    if (chunkStorageWriteChains.get(metaKey) === tracked) {
+      chunkStorageWriteChains.delete(metaKey)
+    }
   }
 }
 

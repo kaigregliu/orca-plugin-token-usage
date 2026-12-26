@@ -291,15 +291,25 @@ export class PeerHttpServer {
         if (settled) return
         settled = true
         if (gen !== this.lifecycleGen) {
+          let closeDone = false
+          const finishClose = () => {
+            if (closeDone) return
+            closeDone = true
+            clearTimeout(closeTimer)
+            resolve()
+          }
+          const closeTimer = setTimeout(finishClose, 1500)
+          if (typeof closeTimer.unref === 'function') {
+            closeTimer.unref()
+          }
           try {
-            srv.close()
+            srv.close(finishClose)
             if (typeof srv.closeAllConnections === 'function') {
               srv.closeAllConnections()
             }
           } catch {
-            // Ignore close failure on superseded server
+            finishClose()
           }
-          resolve()
           return
         }
         this.server = srv
