@@ -264,7 +264,7 @@ export function decodeAntigravityGenMetadata(
   const inputTokens = uncachedInput ?? 0
   const cacheReadTokens = cacheRead ?? 0
   const cacheWriteTokens = 0
-  const reasoningTokens = thinking ?? 0
+  let reasoningTokens = thinking ?? 0
 
   let outputTokens: number
   if (visibleOutput !== undefined) {
@@ -277,13 +277,20 @@ export function decodeAntigravityGenMetadata(
       }
     } else if (totalOutput !== undefined && thinking === undefined && visibleOutput !== totalOutput) {
       const impliedReasoning = totalOutput - visibleOutput
-      if (impliedReasoning < 0) {
+      if (impliedReasoning > 0) {
+        reasoningTokens = impliedReasoning
+      } else {
         warnings.push(
           `Antigravity output schema mismatch: visible(${visibleOutput}) > totalOutput(${totalOutput})`
         )
       }
     }
   } else if (totalOutput !== undefined) {
+    if (reasoningTokens > totalOutput) {
+      warnings.push(
+        `Antigravity output schema mismatch: thinking(${reasoningTokens}) > totalOutput(${totalOutput})`
+      )
+    }
     outputTokens = Math.max(0, totalOutput - reasoningTokens)
   } else {
     outputTokens = 0

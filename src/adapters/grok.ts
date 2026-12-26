@@ -1,58 +1,21 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { PROVIDER_LABELS } from '../providers.ts'
-import type {
-  AggregatedBucket,
-  SourcePathHealth,
-  UsageOrigin,
-  UsageRecord
-} from '../types.ts'
+import type { TokenCounts, UsageOrigin, UsageRecord } from '../types.ts'
 import {
   type AdapterScanContext,
   type AdapterScanResult,
-  type CachedFileEntry,
   type UsageAdapter,
   asRecord,
-  canonicalizeFilePath,
   fileStatFingerprint,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
-  parseTimestampMs,
-  recordsToCompactBuckets,
-  toNonNegInt
+  parseFirstTimestampMs,
+  scanSingleFileSources,
+  toNonNegInt,
+  walkFiles
 } from './index.ts'
-
-function walkGrokUsageFiles(rootPath: string): string[] {
-  try {
-    const st = fs.statSync(rootPath)
-    if (st.isFile()) {
-      return path.basename(rootPath).toLowerCase().endsWith('.json') ? [rootPath] : []
-    }
-  } catch {
-    return []
-  }
-
-  const results: string[] = []
-  const stack = [rootPath]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-      } else if (ent.isFile() && ent.name === 'usage.json') {
-        results.push(full)
-      }
-    }
-  }
-  return results
-}
 
 interface GrokSummaryInfo {
   workspacePath?: string
@@ -109,13 +72,7 @@ function readGrokSummaryInfo(sessionDir: string): GrokSummaryInfo {
   return out
 }
 
-function decomposeGrokTokens(raw: Record<string, unknown>): {
-  inputTokens: number
-  cacheReadTokens: number
-  cacheWriteTokens: number
-  outputTokens: number
-  reasoningTokens: number
-} {
+function decomposeGrokTokens(raw: Record<string, unknown>): TokenCounts {
   const cacheReadTokens = toNonNegInt(raw.cachedReadTokens)
   const cacheWriteTokens = toNonNegInt(raw.cacheCreationTokens)
   const rawInput = toNonNegInt(raw.inputTokens)
@@ -155,7 +112,7 @@ export function parseGrokUsageFile(options: {
   const sessionId = nonEmptyString(parsed.sessionId) ?? fallbackSessionId
   const summary = readGrokSummaryInfo(sessionDir)
   const defaultModel = summary.currentModelId ?? 'grok-unknown'
-  const sessionUpdatedMs = parseTimestampMs(parsed.updatedAt, options.fallbackTimestampMs)
+  const sessionUpdatedMs = parseFirstTimestampMs([parsed.updatedAt], options.fallbackTimestampMs)
   const projectName = inferProjectNameFromPath(summary.workspacePath)
 
   const pushRecord = (args: {
@@ -166,16 +123,7 @@ export function parseGrokUsageFile(options: {
     dedupKey: string
   }): void => {
     const counts = decomposeGrokTokens(args.metrics)
-    if (
-      counts.inputTokens +
-        counts.cacheReadTokens +
-        counts.cacheWriteTokens +
-        counts.outputTokens +
-        counts.reasoningTokens ===
-      0
-    ) {
-      return
-    }
+    if (!hasAnyTokens(counts)) return
     records.push({
       provider: 'grok',
       origin: options.origin,
@@ -203,7 +151,7 @@ export function parseGrokUsageFile(options: {
         typeof turn.turnNumber === 'number' && Number.isFinite(turn.turnNumber)
           ? Math.floor(turn.turnNumber)
           : i + 1
-      const timestampMs = parseTimestampMs(turn.endedAt, sessionUpdatedMs)
+      const timestampMs = parseFirstTimestampMs([turn.endedAt, turn.startedAt], sessionUpdatedMs)
       const turnFallbackModel = nonEmptyString(turn.primaryModelId) ?? defaultModel
       const modelUsage = asRecord(turn.modelUsage)
       const modelEntries = modelUsage ? Object.entries(modelUsage) : []
@@ -250,12 +198,13 @@ export function parseGrokUsageFile(options: {
           })
         }
       } else {
+        const model = nonEmptyString(sessionTotals.primaryModelId) ?? defaultModel
         pushRecord({
-          model: nonEmptyString(sessionTotals.primaryModelId) ?? defaultModel,
+          model,
           timestampMs: sessionUpdatedMs,
           metrics: sessionTotals,
           granularity: 'summary',
-          dedupKey: `grok:${sessionId}:session:${nonEmptyString(sessionTotals.primaryModelId) ?? defaultModel}`
+          dedupKey: `grok:${sessionId}:session:${model}`
         })
       }
     }
@@ -269,122 +218,37 @@ export const grokAdapter: UsageAdapter = {
   label: PROVIDER_LABELS.grok,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
-    const allRecords: UsageRecord[] = []
-    const cachedBuckets: AggregatedBucket[] = []
-    const updatedCacheEntries: Record<string, CachedFileEntry> = {}
-    const activeFileKeys: string[] = []
-    const pathHealth: SourcePathHealth[] = []
-    const warnings: string[] = []
-    const seenSessionIds = new Set<string>()
-    const platform = ctx.platform as NodeJS.Platform
-
-    const candidatesByCanon = new Map<
-      string,
-      { filePath: string; src: (typeof ctx.sources)[number] }
-    >()
-
-    for (const src of ctx.sources) {
-      if (!src.exists) {
-        pathHealth.push({
-          id: src.id,
-          path: src.path,
-          label: src.label,
-          env: src.env,
-          origin: src.origin,
-          exists: false,
-          custom: src.custom,
-          fileCount: 0
-        })
-        continue
-      }
-
-      const files = walkGrokUsageFiles(src.path)
-      pathHealth.push({
-        id: src.id,
-        path: src.path,
-        label: src.label,
-        env: src.env,
-        origin: src.origin,
-        exists: true,
-        custom: src.custom,
-        fileCount: files.length
-      })
-
-      for (const filePath of files) {
-        const canon = canonicalizeFilePath(filePath, platform)
-        if (!candidatesByCanon.has(canon)) {
-          candidatesByCanon.set(canon, { filePath, src })
-        }
-      }
-    }
-
-    const fileCount = candidatesByCanon.size
-
-    for (const [canon, { filePath, src }] of candidatesByCanon.entries()) {
-      let stat: fs.Stats
-      try {
-        stat = fs.statSync(filePath)
-      } catch {
-        continue
-      }
-
-      const sessionDir = path.dirname(filePath)
-      const summaryPath = path.join(sessionDir, 'summary.json')
-      const cwdFilePath = path.join(path.dirname(sessionDir), '.cwd')
-      const auxFingerprint = `${fileStatFingerprint(summaryPath)}|${fileStatFingerprint(cwdFilePath)}`
-
-      const cacheKey = `grok::${canon}`
-      activeFileKeys.push(cacheKey)
-      const cached = ctx.cache[cacheKey]
-      if (
-        cached &&
-        cached.mtimeMs === stat.mtimeMs &&
-        cached.size === stat.size &&
-        (cached.auxFingerprint ?? '') === auxFingerprint
-      ) {
-        cachedBuckets.push(...cached.buckets)
-        for (const b of cached.buckets) {
-          for (const sid of b.sessionIds) seenSessionIds.add(sid)
-        }
-        for (const w of cached.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        continue
-      }
-
-      const parsed = parseGrokUsageFile({
-        filePath,
-        origin: src.origin,
-        machineId: ctx.machineId,
-        platform: ctx.platform,
-        env: src.env,
-        fallbackTimestampMs: stat.mtimeMs
-      })
-      allRecords.push(...parsed.records)
-      if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
-      for (const w of parsed.warnings) {
-        if (!warnings.includes(w)) warnings.push(w)
-      }
-      updatedCacheEntries[cacheKey] = {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        auxFingerprint,
-        sessionCount: parsed.records.length > 0 ? 1 : 0,
-        buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
-        warnings: parsed.warnings
-      }
-    }
-
-    return {
+    return scanSingleFileSources({
       provider: 'grok',
-      records: allRecords,
-      cachedBuckets,
-      updatedCacheEntries,
-      activeFileKeys,
-      pathHealth,
-      fileCount,
-      sessionCount: seenSessionIds.size,
-      warnings
-    }
+      ctx,
+      discoverFiles: (src) =>
+        walkFiles(
+          src.path,
+          (name, fullPath) =>
+            name === 'usage.json' ||
+            (fullPath === src.path && name.toLowerCase().endsWith('.json'))
+        ),
+      getAuxFingerprint: (_src, filePath) => {
+        const sessionDir = path.dirname(filePath)
+        const summaryPath = path.join(sessionDir, 'summary.json')
+        const cwdFilePath = path.join(path.dirname(sessionDir), '.cwd')
+        return `${fileStatFingerprint(summaryPath)}|${fileStatFingerprint(cwdFilePath)}`
+      },
+      parseFile: async ({ src, filePath, stat }) => {
+        const parsed = parseGrokUsageFile({
+          filePath,
+          origin: src.origin,
+          machineId: ctx.machineId,
+          platform: ctx.platform,
+          env: src.env,
+          fallbackTimestampMs: stat.mtimeMs
+        })
+        return {
+          records: parsed.records,
+          sessionIds: parsed.records.length > 0 ? [parsed.sessionId] : [],
+          warnings: parsed.warnings
+        }
+      }
+    })
   }
 }

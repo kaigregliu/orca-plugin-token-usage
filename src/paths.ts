@@ -161,12 +161,17 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
       )
     )
   } else {
-    const xdgConfig = env.XDG_CONFIG_HOME || joinForPlatform(platform, homeDir, '.config')
+    const xdgConfig =
+      env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.trim()
+        ? expandLeadingTilde(env.XDG_CONFIG_HOME, homeDir, platform)
+        : joinForPlatform(platform, homeDir, '.config')
     addOrcaAgyRoot(joinForPlatform(platform, xdgConfig, 'orca', 'agy-sessions'))
   }
 
+  let anyOrcaRootExists = false
   for (const orcaAgyRoot of orcaAgyRoots) {
     if (existsSync(orcaAgyRoot)) {
+      anyOrcaRootExists = true
       const hashes = readdirSync(orcaAgyRoot)
       let addedAny = false
       for (const h of hashes) {
@@ -200,17 +205,18 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
           exists: true
         })
       }
-    } else if (orcaAgyRoots.length === 1 || orcaAgyRoot === orcaAgyRoots[orcaAgyRoots.length - 1]) {
-      pushPath({
-        provider: 'antigravity',
-        path: orcaAgyRoot,
-        label: 'Orca Antigravity',
-        origin: 'orca',
-        env: 'native',
-        custom: false,
-        exists: false
-      })
     }
+  }
+  if (!anyOrcaRootExists && orcaAgyRoots.length > 0) {
+    pushPath({
+      provider: 'antigravity',
+      path: orcaAgyRoots[0]!,
+      label: 'Orca Antigravity',
+      origin: 'orca',
+      env: 'native',
+      custom: false,
+      exists: false
+    })
   }
 
   // Antigravity External IDE & CLI
@@ -713,10 +719,11 @@ export function discoverLocalPaths(deps: PathDiscoveryDeps): DiscoveredSourcePat
     const expanded = expandLeadingTilde(custom.path, homeDir, platform)
     const isWslUnc = /^\\\\(wsl\.localhost|wsl\$)\\([^\\]+)/i.exec(expanded)
     const envName = isWslUnc ? `wsl:${isWslUnc[2]}` : 'native'
+    const baseName = (platform === 'win32' ? path.win32 : path.posix).basename(expanded)
     pushPath({
       provider: custom.provider,
       path: expanded,
-      label: custom.label?.trim() || `Custom (${path.basename(expanded) || expanded})`,
+      label: custom.label?.trim() || `Custom (${baseName || expanded})`,
       origin: 'external',
       env: envName,
       custom: true,

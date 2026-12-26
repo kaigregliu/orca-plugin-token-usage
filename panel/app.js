@@ -4,15 +4,22 @@ import {
   computeHeatmapMonthLabels,
   computeHeatmapSvgSize,
   computeVisibleHeatmapWeeks,
+  copyTextToClipboard,
+  createAsyncQueue,
+  createRequestSequencer,
   filterUnaddedDiscoveredPeers,
   formatDiscoveryToastMessage,
   formatPeerErrorBadge,
   formatPeerErrorReason,
   formatSuggestedHostLabel,
   isUnauthorizedPeerError,
+  reconcileSelectedMachine,
   savePeerServerWithOptionalToken,
   sliceHeatmapCellsToWeeks
 } from './panel-helpers.js'
+
+const dashboardSequencer = createRequestSequencer()
+const mutationQueue = createAsyncQueue()
 
 const state = {
   tab: 'overview',
@@ -101,18 +108,32 @@ async function fetchDashboard(
   isBackgroundUpdate = false,
   fetchOptions = {}
 ) {
+  const { seq } = dashboardSequencer.begin()
   setLoading(true)
   if (!state.snapshot) {
     $('lastScanLabel').textContent = 'Scanning…'
     $('loadErrorBanner').classList.add('hidden')
   }
+  let shouldRefetchReconciled = false
   try {
+    const reqQuery = { ...state.query }
     const snap = forceRefresh
       ? await orca.plugin.request('usage.refresh', {
           forceFull,
-          query: state.query
+          query: reqQuery
         })
-      : await orca.plugin.request('usage.getDashboard', state.query)
+      : await orca.plugin.request('usage.getDashboard', reqQuery)
+
+    if (!dashboardSequencer.isCurrent(seq)) {
+      return
+    }
+
+    const reconciled = reconcileSelectedMachine(state.query, snap.machines)
+    if (reconciled.changed) {
+      state.query = reconciled.query
+      shouldRefetchReconciled = true
+    }
+
     state.snapshot = snap
 
     // Clear stale test results once a peer transitions cleanly to online on refresh
@@ -140,9 +161,16 @@ async function fetchDashboard(
     }
 
     $('loadErrorBanner').classList.add('hidden')
-    switchTab(state.tab)
-    renderAll({ preserveInputs: isBackgroundUpdate })
+    $('viewOverview').classList.toggle('hidden', state.tab !== 'overview')
+    $('viewSources').classList.toggle('hidden', state.tab !== 'sources')
+    renderAll({
+      preserveInputs:
+        isBackgroundUpdate || Boolean(fetchOptions.preserveInputs)
+    })
   } catch (err) {
+    if (!dashboardSequencer.isCurrent(seq)) {
+      return
+    }
     const msg = err?.message || String(err || 'Unknown error')
     showToast(`Failed to load usage: ${msg}`, true)
     if (!state.snapshot) {
@@ -152,7 +180,13 @@ async function fetchDashboard(
       $('viewOverview').classList.add('hidden')
     }
   } finally {
-    setLoading(false)
+    const { inFlight, shouldReplayPending } = dashboardSequencer.end()
+    setLoading(inFlight > 0)
+    if (shouldRefetchReconciled) {
+      void fetchDashboard(false, false, true)
+    } else if (shouldReplayPending) {
+      void fetchDashboard(false, false, true)
+    }
   }
 }
 
@@ -279,6 +313,7 @@ function renderHeatmap(snap) {
   const allCells = snap.dailyHeatmap || []
   const container = $('heatmapContainer')
   const tooltip = $('heatmapTooltip')
+  tooltip.classList.add('hidden')
 
   if (allCells.length === 0) {
     $('heatmapMeta').textContent = '0 active days'
@@ -368,7 +403,10 @@ function renderHeatmap(snap) {
     tooltip.innerHTML = `<strong>${escapeHtml(cell.day)}</strong> · ${formatTokens(cell.totalTokens)} tok${costPart}<br><span class="muted-xs">${cell.sessions} session(s) · ${cell.turns} turn(s)</span>`
     tooltip.classList.remove('hidden')
     const cardRect = card.getBoundingClientRect()
-    const left = Math.min(cardRect.width - tooltip.offsetWidth - 8, Math.max(8, ev.clientX - cardRect.left + 10))
+    const left = Math.max(
+      8,
+      Math.min(cardRect.width - tooltip.offsetWidth - 8, ev.clientX - cardRect.left + 10)
+    )
     const top = Math.max(8, ev.clientY - cardRect.top - tooltip.offsetHeight - 10)
     tooltip.style.left = `${left}px`
     tooltip.style.top = `${top}px`
@@ -689,15 +727,22 @@ function renderSourcesAndPeers(snap, options = {}) {
   const providerSelect = $('customPathProvider')
   const localSources = snap.sources.filter((s) => s.provider !== 'orca')
   if (providerSelect && localSources.length > 0) {
-    const prevValue = providerSelect.value
-    providerSelect.innerHTML = localSources
+    const nextOptionsHtml = localSources
       .map(
         (s) =>
           `<option value="${escapeHtml(s.provider)}">${escapeHtml(s.label)}</option>`
       )
       .join('')
-    if (prevValue && localSources.some((s) => s.provider === prevValue)) {
-      providerSelect.value = prevValue
+    if (
+      providerSelect.dataset.optionsSig !== nextOptionsHtml &&
+      (!preserveInputs || providerSelect !== document.activeElement)
+    ) {
+      const prevValue = providerSelect.value
+      providerSelect.innerHTML = nextOptionsHtml
+      providerSelect.dataset.optionsSig = nextOptionsHtml
+      if (prevValue && localSources.some((s) => s.provider === prevValue)) {
+        providerSelect.value = prevValue
+      }
     }
   }
 
@@ -733,6 +778,7 @@ function renderSourcesAndPeers(snap, options = {}) {
     $('inputPeerHost').value = snap.settings.peerServerHost || '127.0.0.1'
     $('inputPeerPort').value = String(snap.settings.peerServerPort || 17831)
     $('peerServerEnabled').checked = Boolean(snap.settings.peerServerEnabled)
+    state.dirtyServerForm = false
   }
   $('labelMachineId').textContent = snap.localMachine.machineId
 
@@ -784,6 +830,10 @@ function renderSourcesAndPeers(snap, options = {}) {
   $('secretsUnavailableWarn').classList.toggle('hidden', snap.secretsProtection !== 'unavailable')
   $('btnCopyGeneratedToken').classList.toggle('hidden', !state.lastGeneratedToken)
   $('generatedTokenBanner').classList.toggle('hidden', !state.lastGeneratedToken)
+  const tokenDisplay = $('generatedTokenDisplay')
+  if (tokenDisplay) {
+    tokenDisplay.value = state.lastGeneratedToken || ''
+  }
 
   // Discovered Orca peers (always filtered against currently configured remote peers)
   const remoteConfigs = snap.settings.remotePeers || []
@@ -902,6 +952,7 @@ function renderSourcesAndPeers(snap, options = {}) {
   // Pricing table (preserve unsaved or focused pricing rate inputs during background updates)
   const pricingWrap = $('pricingTableWrap')
   if (!preserveInputs || (!state.dirtyPricingTable && !isFocusedInside(pricingWrap))) {
+    state.dirtyPricingTable = false
     const pricingEntries = Object.entries(snap.pricing || {}).sort(([a], [b]) =>
       a === 'default' ? 1 : b === 'default' ? -1 : a.localeCompare(b)
     )
@@ -990,14 +1041,45 @@ async function discoverPairedPeers({ silent = false } = {}) {
   }
 }
 
-async function copyGeneratedToken() {
-  if (!state.lastGeneratedToken) return
-  try {
-    await navigator.clipboard.writeText(state.lastGeneratedToken)
-    showToast('Copied Bearer token — paste this exact token onto your other machines.')
-  } catch {
-    showToast('Select the token field to copy manually')
+function readPricingTableFromDom() {
+  const table = {}
+  for (const row of $('pricingTableWrap').querySelectorAll('tr[data-pricing-model]')) {
+    const model = row.dataset.pricingModel
+    if (!model) continue
+    const rates = {}
+    for (const inp of row.querySelectorAll('input[data-field]')) {
+      const parsed = Number(inp.value)
+      rates[inp.dataset.field] = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+    }
+    table[model] = rates
   }
+  return table
+}
+
+async function copyGeneratedToken() {
+  const token = (state.lastGeneratedToken || $('inputBearerToken')?.value || '').trim()
+  if (!token) return
+  const result = await copyTextToClipboard(token, {
+    fallbackCopy:
+      token === state.lastGeneratedToken
+        ? async () => {
+            const res = await orca.plugin.request('peer.copyToken')
+            return Boolean(res && res.ok)
+          }
+        : undefined
+  })
+  if (result.ok) {
+    showToast('Copied Bearer token — paste this exact token onto your other machines.')
+    return
+  }
+  const display = $('generatedTokenDisplay')
+  if (display && state.lastGeneratedToken) {
+    display.focus()
+    display.select()
+    showToast('Press Ctrl+C (Cmd+C) to copy the selected Bearer token')
+    return
+  }
+  showToast('Copy blocked by frame permissions; select the token manually', true)
 }
 
 function scheduleHeatmapResizeCheck() {
@@ -1088,11 +1170,13 @@ function wireEvents() {
   })
 
   $('wslToggle').addEventListener('change', async (ev) => {
+    const enabled = ev.target.checked
     try {
-      await orca.plugin.request('sources.setWslEnabled', { enabled: ev.target.checked })
-      await fetchDashboard(false)
+      await orca.plugin.request('sources.setWslEnabled', { enabled })
+      await fetchDashboard(false, false, true)
       showToast('Updated WSL discovery setting')
     } catch (err) {
+      ev.target.checked = !enabled
       showToast(`Update failed: ${err?.message || err}`, true)
     }
   })
@@ -1100,54 +1184,71 @@ function wireEvents() {
   $('sourcesList').addEventListener('change', async (ev) => {
     const input = ev.target.closest('.source-toggle')
     if (!input) return
+    const enabled = input.checked
     try {
       await orca.plugin.request('sources.setEnabled', {
         provider: input.dataset.provider,
-        enabled: input.checked
+        enabled
       })
-      await fetchDashboard(false)
+      await fetchDashboard(false, false, true)
     } catch (err) {
+      input.checked = !enabled
       showToast(`Toggle failed: ${err?.message || err}`, true)
     }
   })
 
   $('addCustomPathForm').addEventListener('submit', async (ev) => {
     ev.preventDefault()
-    if (!state.snapshot) return
     const p = $('customPathInput').value.trim()
-    if (!p) return
-    const next = [
-      ...(state.snapshot.settings.customPaths || []),
-      {
-        id: `custom-${Date.now()}`,
-        provider: $('customPathProvider').value,
+    const provider = $('customPathProvider').value
+    const label = $('customPathLabel').value.trim()
+    if (!p || !provider) return
+    await mutationQueue.enqueue(async () => {
+      if (!state.snapshot) return
+      const entry = {
+        id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        provider,
         path: p,
-        label: $('customPathLabel').value.trim() || undefined,
+        ...(label ? { label } : {}),
         enabled: true
       }
-    ]
-    try {
-      await orca.plugin.request('sources.saveCustomPaths', { customPaths: next })
-      $('customPathInput').value = ''
-      $('customPathLabel').value = ''
-      await fetchDashboard(false)
-      showToast('Added custom path')
-    } catch (err) {
-      showToast(`Failed to save custom path: ${err?.message || err}`, true)
-    }
+      const next = [...(state.snapshot.settings.customPaths || []), entry]
+      try {
+        await orca.plugin.request('sources.saveCustomPaths', { customPaths: next })
+        if (state.snapshot?.settings) {
+          state.snapshot.settings.customPaths = next
+        }
+        $('customPathInput').value = ''
+        $('customPathLabel').value = ''
+        await fetchDashboard(false, false, true)
+        showToast('Added custom path')
+      } catch (err) {
+        showToast(`Failed to save custom path: ${err?.message || err}`, true)
+      }
+    })
   })
 
   $('customPathsList').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('.remove-custom-path')
-    if (!btn || !state.snapshot) return
-    const next = (state.snapshot.settings.customPaths || []).filter((c) => c.id !== btn.dataset.id)
-    try {
-      await orca.plugin.request('sources.saveCustomPaths', { customPaths: next })
-      await fetchDashboard(false)
-      showToast('Removed custom path')
-    } catch (err) {
-      showToast(`Remove failed: ${err?.message || err}`, true)
-    }
+    if (!btn) return
+    const removeId = btn.dataset.id
+    btn.disabled = true
+    await mutationQueue.enqueue(async () => {
+      if (!state.snapshot) return
+      const next = (state.snapshot.settings.customPaths || []).filter((c) => c.id !== removeId)
+      try {
+        await orca.plugin.request('sources.saveCustomPaths', { customPaths: next })
+        if (state.snapshot?.settings) {
+          state.snapshot.settings.customPaths = next
+        }
+        await fetchDashboard(false, false, true)
+        showToast('Removed custom path')
+      } catch (err) {
+        showToast(`Remove failed: ${err?.message || err}`, true)
+      } finally {
+        btn.disabled = false
+      }
+    })
   })
 
   for (const id of ['inputMachineAlias', 'inputPeerHost', 'inputPeerPort', 'peerServerEnabled']) {
@@ -1181,69 +1282,96 @@ function wireEvents() {
   })
 
   $('btnSaveServer').addEventListener('click', async () => {
-    try {
-      const { savedToken, serverRes } = await savePeerServerWithOptionalToken({
-        request: (method, input) => orca.plugin.request(method, input),
-        machineAlias: $('inputMachineAlias').value.trim(),
-        enabled: $('peerServerEnabled').checked,
-        host: $('inputPeerHost').value.trim() || '127.0.0.1',
-        port: Number($('inputPeerPort').value) || 17831,
-        pendingToken: $('inputBearerToken').value,
-        lastGeneratedToken: state.lastGeneratedToken
-      })
-      if (savedToken) {
+    const btn = $('btnSaveServer')
+    btn.disabled = true
+    await mutationQueue.enqueue(async () => {
+      const clearSavedTokenUi = () => {
         $('inputBearerToken').value = ''
         state.lastGeneratedToken = ''
         state.peerTestFeedback = {}
+        updateServerDirtyIndicator()
       }
-      state.dirtyServerForm = false
-      updateServerDirtyIndicator()
-      await fetchDashboard(false)
-      if (serverRes?.status?.error) {
-        showToast(serverRes.status.error, true)
-      } else {
-        showToast(
-          savedToken
-            ? 'Saved Bearer token and Peer HTTP server settings'
-            : 'Saved Peer HTTP server settings'
-        )
+      try {
+        const { savedToken, serverRes } = await savePeerServerWithOptionalToken({
+          request: (method, input) => orca.plugin.request(method, input),
+          machineAlias: $('inputMachineAlias').value.trim(),
+          enabled: $('peerServerEnabled').checked,
+          host: $('inputPeerHost').value.trim() || '127.0.0.1',
+          port: Number($('inputPeerPort').value) || 17831,
+          pendingToken: $('inputBearerToken').value,
+          lastGeneratedToken: state.lastGeneratedToken,
+          onTokenSaved: clearSavedTokenUi
+        })
+        state.dirtyServerForm = false
+        updateServerDirtyIndicator()
+        await fetchDashboard(false, false, true)
+        if (serverRes?.status?.error) {
+          showToast(serverRes.status.error, true)
+        } else {
+          showToast(
+            savedToken
+              ? 'Saved Bearer token and Peer HTTP server settings'
+              : 'Saved Peer HTTP server settings'
+          )
+        }
+      } catch (err) {
+        if (err?.savedToken) {
+          await fetchDashboard(false, false, true)
+        }
+        showToast(`Server update failed: ${err?.message || err}`, true)
+      } finally {
+        btn.disabled = false
       }
-    } catch (err) {
-      showToast(`Server update failed: ${err?.message || err}`, true)
-    }
+    })
   })
 
   $('btnSaveToken').addEventListener('click', async () => {
     const token = $('inputBearerToken').value.trim()
-    try {
-      await orca.plugin.request('peer.setToken', { token })
-      $('inputBearerToken').value = ''
-      state.lastGeneratedToken = ''
-      state.peerTestFeedback = {}
-      updateServerDirtyIndicator()
-      await fetchDashboard(false)
-      showToast(token ? 'Saved Bearer token to encrypted Secrets' : 'Cleared Bearer token')
-    } catch (err) {
-      showToast(`Failed to save secret: ${err?.message || err}`, true)
-    }
+    await mutationQueue.enqueue(async () => {
+      try {
+        await orca.plugin.request('peer.setToken', { token })
+        $('inputBearerToken').value = ''
+        state.lastGeneratedToken = ''
+        state.peerTestFeedback = {}
+        updateServerDirtyIndicator()
+        await fetchDashboard(false, false, true)
+        showToast(token ? 'Saved Bearer token to encrypted Secrets' : 'Cleared Bearer token')
+      } catch (err) {
+        showToast(`Failed to save secret: ${err?.message || err}`, true)
+      }
+    })
   })
 
   $('btnGenerateToken').addEventListener('click', async () => {
-    try {
-      const res = await orca.plugin.request('peer.generateToken')
-      state.lastGeneratedToken = res.token
-      state.peerTestFeedback = {}
-      $('inputBearerToken').value = res.token
-      updateServerDirtyIndicator()
-      await fetchDashboard(false)
-      showToast('Generated & saved Bearer token. Copy and paste this exact token onto your other machines.')
-    } catch (err) {
-      showToast(`Token generation failed: ${err?.message || err}`, true)
-    }
+    const btn = $('btnGenerateToken')
+    btn.disabled = true
+    await mutationQueue.enqueue(async () => {
+      try {
+        const res = await orca.plugin.request('peer.generateToken')
+        state.lastGeneratedToken = res.token
+        state.peerTestFeedback = {}
+        $('inputBearerToken').value = res.token
+        updateServerDirtyIndicator()
+        await fetchDashboard(false, false, true)
+        showToast(
+          'Generated & saved Bearer token. Copy and paste this exact token onto your other machines.'
+        )
+      } catch (err) {
+        showToast(`Token generation failed: ${err?.message || err}`, true)
+      } finally {
+        btn.disabled = false
+      }
+    })
   })
 
   $('btnCopyGeneratedToken').addEventListener('click', () => void copyGeneratedToken())
   $('btnCopyGeneratedBannerToken').addEventListener('click', () => void copyGeneratedToken())
+  const generatedTokenDisplay = $('generatedTokenDisplay')
+  if (generatedTokenDisplay) {
+    generatedTokenDisplay.addEventListener('click', () => {
+      generatedTokenDisplay.select()
+    })
+  }
 
   $('btnDiscoverPeers').addEventListener('click', () => {
     state.autoDiscoverAttempted = true
@@ -1273,48 +1401,53 @@ function wireEvents() {
   })
 
   async function addRemotePeer({ name, baseUrl, fromDiscovered = false }) {
-    if (!state.snapshot) return false
     const cleanName = String(name || '').trim()
     const cleanUrl = String(baseUrl || '').trim().replace(/\/+$/, '')
     if (!cleanName || !cleanUrl) return false
 
-    const newPeer = {
-      id: `peer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: cleanName,
-      baseUrl: cleanUrl,
-      enabled: true
-    }
-    const next = [...(state.snapshot.settings.remotePeers || []), newPeer]
-    try {
-      const saveRes = await orca.plugin.request('peer.saveRemotes', { peers: next })
-      if (fromDiscovered || state.discoveredPeers.length > 0) {
-        state.discoveredPeers = filterUnaddedDiscoveredPeers(
-          state.discoveredPeers,
-          next
-        ).unadded
+    return mutationQueue.enqueue(async () => {
+      if (!state.snapshot) return false
+      const newPeer = {
+        id: `peer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: cleanName,
+        baseUrl: cleanUrl,
+        enabled: true
       }
-      await fetchDashboard(false)
-      const savedPeers = state.snapshot?.settings?.remotePeers || []
-      const statuses = state.snapshot?.peers || saveRes?.peers || []
-      const feedback = buildPeerAddFeedback(newPeer, statuses, savedPeers)
-      state.peerAddFeedback = feedback
-      state.lastAddedPeerId = feedback.peerId
-      state.scrollToAddedPeerId = feedback.peerId
-      renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
-      showToast(feedback.title, feedback.variant === 'error')
-      return feedback.variant !== 'error'
-    } catch (err) {
-      const msg = err?.message || String(err || 'Unknown error')
-      state.peerAddFeedback = {
-        variant: 'error',
-        peerId: null,
-        title: `Failed to add "${cleanName}"`,
-        detail: `${cleanUrl} · ${msg}`
+      const next = [...(state.snapshot.settings.remotePeers || []), newPeer]
+      try {
+        const saveRes = await orca.plugin.request('peer.saveRemotes', { peers: next })
+        if (state.snapshot?.settings) {
+          state.snapshot.settings.remotePeers = next
+        }
+        if (fromDiscovered || state.discoveredPeers.length > 0) {
+          state.discoveredPeers = filterUnaddedDiscoveredPeers(
+            state.discoveredPeers,
+            next
+          ).unadded
+        }
+        await fetchDashboard(false, false, true)
+        const savedPeers = state.snapshot?.settings?.remotePeers || []
+        const statuses = state.snapshot?.peers || saveRes?.peers || []
+        const feedback = buildPeerAddFeedback(newPeer, statuses, savedPeers)
+        state.peerAddFeedback = feedback
+        state.lastAddedPeerId = feedback.peerId
+        state.scrollToAddedPeerId = feedback.peerId
+        renderSourcesAndPeers(state.snapshot, { preserveInputs: true })
+        showToast(feedback.title, feedback.variant === 'error')
+        return feedback.variant !== 'error'
+      } catch (err) {
+        const msg = err?.message || String(err || 'Unknown error')
+        state.peerAddFeedback = {
+          variant: 'error',
+          peerId: null,
+          title: `Failed to add "${cleanName}"`,
+          detail: `${cleanUrl} · ${msg}`
+        }
+        renderPeerAddFeedbackBanner()
+        showToast(`Failed to add peer: ${msg}`, true)
+        return false
       }
-      renderPeerAddFeedbackBanner()
-      showToast(`Failed to add peer: ${msg}`, true)
-      return false
-    }
+    })
   }
 
   $('discoveredPeersBox').addEventListener('click', async (ev) => {
@@ -1337,21 +1470,30 @@ function wireEvents() {
     const removeBtn = ev.target.closest('.remove-peer-btn')
     if (removeBtn) {
       const removedId = removeBtn.dataset.id
-      try {
-        const next = (state.snapshot.settings.remotePeers || []).filter(
-          (p) => p.id !== removedId
-        )
-        if (state.lastAddedPeerId === removedId) {
-          state.lastAddedPeerId = null
-          state.peerAddFeedback = null
+      removeBtn.disabled = true
+      await mutationQueue.enqueue(async () => {
+        if (!state.snapshot) return
+        try {
+          const next = (state.snapshot.settings.remotePeers || []).filter(
+            (p) => p.id !== removedId
+          )
+          if (state.lastAddedPeerId === removedId) {
+            state.lastAddedPeerId = null
+            state.peerAddFeedback = null
+          }
+          delete state.peerTestFeedback[removedId]
+          await orca.plugin.request('peer.saveRemotes', { peers: next })
+          if (state.snapshot?.settings) {
+            state.snapshot.settings.remotePeers = next
+          }
+          await fetchDashboard(false, false, true)
+          showToast('Removed peer')
+        } catch (err) {
+          showToast(`Failed to remove peer: ${err?.message || err}`, true)
+        } finally {
+          removeBtn.disabled = false
         }
-        delete state.peerTestFeedback[removedId]
-        await orca.plugin.request('peer.saveRemotes', { peers: next })
-        await fetchDashboard(false)
-        showToast('Removed peer')
-      } catch (err) {
-        showToast(`Failed to remove peer: ${err?.message || err}`, true)
-      }
+      })
       return
     }
     const testBtn = ev.target.closest('.test-peer-btn')
@@ -1395,73 +1537,112 @@ function wireEvents() {
 
   $('remotePeersList').addEventListener('change', async (ev) => {
     const toggle = ev.target.closest('.peer-enable-toggle')
-    if (!toggle || !state.snapshot) return
-    try {
-      const next = (state.snapshot.settings.remotePeers || []).map((p) =>
-        p.id === toggle.dataset.id ? { ...p, enabled: toggle.checked } : p
-      )
-      await orca.plugin.request('peer.saveRemotes', { peers: next })
-      await fetchDashboard(false)
-    } catch (err) {
-      showToast(`Failed to update peer toggle: ${err?.message || err}`, true)
-    }
+    if (!toggle) return
+    const peerId = toggle.dataset.id
+    const enabled = toggle.checked
+    await mutationQueue.enqueue(async () => {
+      if (!state.snapshot) return
+      try {
+        const next = (state.snapshot.settings.remotePeers || []).map((p) =>
+          p.id === peerId ? { ...p, enabled } : p
+        )
+        await orca.plugin.request('peer.saveRemotes', { peers: next })
+        if (state.snapshot?.settings) {
+          state.snapshot.settings.remotePeers = next
+        }
+        await fetchDashboard(false, false, true)
+      } catch (err) {
+        toggle.checked = !enabled
+        showToast(`Failed to update peer toggle: ${err?.message || err}`, true)
+      }
+    })
   })
 
   $('btnSavePricing').addEventListener('click', async () => {
-    const table = {}
-    for (const row of $('pricingTableWrap').querySelectorAll('tr[data-pricing-model]')) {
-      const model = row.dataset.pricingModel
-      const rates = {}
-      for (const inp of row.querySelectorAll('input[data-field]')) {
-        rates[inp.dataset.field] = Number(inp.value) || 0
+    const btn = $('btnSavePricing')
+    btn.disabled = true
+    await mutationQueue.enqueue(async () => {
+      const table = readPricingTableFromDom()
+      try {
+        const res = await orca.plugin.request('pricing.save', { pricing: table })
+        if (state.snapshot && res?.pricing) {
+          state.snapshot.pricing = res.pricing
+        }
+        state.dirtyPricingTable = false
+        await fetchDashboard(false, false, true)
+        showToast('Saved model pricing rates')
+      } catch (err) {
+        showToast(`Save failed: ${err?.message || err}`, true)
+      } finally {
+        btn.disabled = false
       }
-      table[model] = rates
-    }
-    try {
-      await orca.plugin.request('pricing.save', { pricing: table })
-      state.dirtyPricingTable = false
-      await fetchDashboard(false)
-      showToast('Saved model pricing rates')
-    } catch (err) {
-      showToast(`Save failed: ${err?.message || err}`, true)
-    }
+    })
   })
 
   $('btnResetPricing').addEventListener('click', async () => {
-    try {
-      await orca.plugin.request('pricing.reset')
-      state.dirtyPricingTable = false
-      await fetchDashboard(false)
-      showToast('Reset model pricing to defaults')
-    } catch (err) {
-      showToast(`Reset failed: ${err?.message || err}`, true)
-    }
+    const btn = $('btnResetPricing')
+    btn.disabled = true
+    await mutationQueue.enqueue(async () => {
+      try {
+        const res = await orca.plugin.request('pricing.reset')
+        if (state.snapshot && res?.pricing) {
+          state.snapshot.pricing = res.pricing
+        }
+        state.dirtyPricingTable = false
+        await fetchDashboard(false, false, true)
+        showToast('Reset model pricing to defaults')
+      } catch (err) {
+        showToast(`Reset failed: ${err?.message || err}`, true)
+      } finally {
+        btn.disabled = false
+      }
+    })
   })
 
   $('addPricingRowForm').addEventListener('submit', async (ev) => {
     ev.preventDefault()
-    if (!state.snapshot) return
-    const model = $('newPricingModel').value.trim()
+    const model = $('newPricingModel').value.trim().toLowerCase()
     if (!model) return
-    try {
-      const next = {
-        ...state.snapshot.pricing,
-        [model]: {
-          inputPer1M: 1.0,
-          cacheReadPer1M: 0.1,
-          cacheWritePer1M: 0.25,
-          outputPer1M: 4.0,
-          reasoningPer1M: 4.0
-        }
-      }
-      await orca.plugin.request('pricing.save', { pricing: next })
-      $('newPricingModel').value = ''
-      state.dirtyPricingTable = false
-      await fetchDashboard(false)
-      showToast(`Added pricing rule for ${model}`)
-    } catch (err) {
-      showToast(`Failed to add pricing model: ${err?.message || err}`, true)
+    if (model === '__proto__' || model === 'constructor' || model === 'prototype') {
+      showToast(`Invalid model key "${model}"`, true)
+      return
     }
+    await mutationQueue.enqueue(async () => {
+      if (!state.snapshot) return
+      const existingPricing = state.dirtyPricingTable
+        ? readPricingTableFromDom()
+        : { ...(state.snapshot.pricing || {}) }
+      if (Object.hasOwn(existingPricing, model)) {
+        const existingRow = $('pricingTableWrap').querySelector(
+          `tr[data-pricing-model="${CSS.escape(model)}"] input`
+        )
+        if (existingRow) existingRow.focus()
+        showToast(`Pricing rule for "${model}" already exists`, true)
+        return
+      }
+      try {
+        const next = {
+          ...existingPricing,
+          [model]: {
+            inputPer1M: 1.0,
+            cacheReadPer1M: 0.1,
+            cacheWritePer1M: 0.25,
+            outputPer1M: 4.0,
+            reasoningPer1M: 4.0
+          }
+        }
+        const res = await orca.plugin.request('pricing.save', { pricing: next })
+        if (state.snapshot && res?.pricing) {
+          state.snapshot.pricing = res.pricing
+        }
+        $('newPricingModel').value = ''
+        state.dirtyPricingTable = false
+        await fetchDashboard(false, false, true)
+        showToast(`Added pricing rule for ${model}`)
+      } catch (err) {
+        showToast(`Failed to add pricing model: ${err?.message || err}`, true)
+      }
+    })
   })
 }
 
@@ -1471,14 +1652,16 @@ function initOrcaBridge() {
   })
 
   orca.plugin.on('usage.updated', () => {
-    if (!state.loading) {
+    if (dashboardSequencer.inFlight > 0) {
+      dashboardSequencer.markPendingBackground()
+    } else {
       void fetchDashboard(false, false, true)
     }
   })
 
   orca.plugin.on('panel.focus', () => {
     switchTab('overview')
-    void fetchDashboard(false)
+    void fetchDashboard(false, false, true)
   })
 }
 

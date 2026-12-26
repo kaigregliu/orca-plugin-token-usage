@@ -1,7 +1,7 @@
 import http from 'node:http'
 import type os from 'node:os'
 import { assert, describe, test } from 'orca/testing'
-import { buildPeerUsageResponse } from '../aggregator.ts'
+import { PLUGIN_VERSION, buildPeerUsageResponse } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
 import {
   type CachedPeerSnapshot,
@@ -57,7 +57,7 @@ describe('Peer HTTP server & client', () => {
         machineId: 'mac-mini-01',
         alias: 'Mac Mini',
         platform: 'darwin',
-        version: '0.1.6',
+        version: PLUGIN_VERSION,
         providers: ['antigravity', 'codex'],
         lastScanAt: 1798114000000
       }),

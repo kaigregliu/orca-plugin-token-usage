@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   type FileScanCache,
@@ -51,7 +52,21 @@ import type {
   UsageOrigin
 } from './types.ts'
 
-export const PLUGIN_VERSION = '0.1.6'
+function loadPluginVersion(): string {
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8')
+    ) as { version?: unknown }
+    if (typeof raw.version === 'string' && raw.version.trim()) {
+      return raw.version.trim()
+    }
+  } catch {
+    // Fallback if manifest cannot be read
+  }
+  return '0.0.0'
+}
+
+export const PLUGIN_VERSION = loadPluginVersion()
 export const HEATMAP_DAYS = 365
 
 export { PROVIDER_LABELS }
@@ -120,7 +135,6 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   }
   const hasActiveOpenCodeDb = activeOpenCodeEnvs.size > 0
 
-  const enabledLocalProviders = new Set<LocalProviderId>()
   const sources: SourceStatus[] = []
   const nextCache: FileScanCache = {}
   const rawBuckets: AggregatedBucket[] = []
@@ -139,7 +153,6 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
         result: null
       }
     }
-    enabledLocalProviders.add(adapter.provider)
     const result = await adapter.scan({
       machineId,
       platform,
@@ -232,7 +245,6 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   const fallback = buildOrcaFallbackBuckets({
     enrichment,
     coveredSessionIds,
-    enabledLocalProviders,
     machineId,
     platform
   })
@@ -280,6 +292,7 @@ export function mergeBuckets(buckets: AggregatedBucket[]): AggregatedBucket[] {
       for (const sid of b.sessionIds) {
         if (!acc.sessionIds.includes(sid)) acc.sessionIds.push(sid)
       }
+      if (!acc.workspacePath && b.workspacePath) acc.workspacePath = b.workspacePath
       if (b.firstTimestampMs < acc.firstTimestampMs) acc.firstTimestampMs = b.firstTimestampMs
       if (b.lastTimestampMs > acc.lastTimestampMs) acc.lastTimestampMs = b.lastTimestampMs
     }

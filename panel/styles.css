@@ -326,10 +326,6 @@ code,
   background: var(--tu-warn);
 }
 
-.dot-err {
-  background: var(--tu-err);
-}
-
 .btn {
   border: 1px solid var(--tu-border);
   background: var(--tu-btn-bg);
@@ -1035,6 +1031,15 @@ code,
 .generated-token-banner-title {
   font-weight: 600;
   color: var(--tu-ok-fg);
+}
+
+.generated-token-input {
+  margin-top: 4px;
+  font-size: 11px;
+  padding: 4px 7px;
+  width: 100%;
+  box-sizing: border-box;
+  user-select: all;
 }
 
 .peer-error-detail {

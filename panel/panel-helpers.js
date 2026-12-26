@@ -174,16 +174,181 @@ export async function savePeerServerWithOptionalToken(options) {
   if (pendingToken && pendingToken !== lastGeneratedToken) {
     await options.request('peer.setToken', { token: pendingToken })
     savedToken = true
+    if (typeof options.onTokenSaved === 'function') {
+      options.onTokenSaved()
+    }
   }
 
-  const serverRes = await options.request('peer.updateServer', {
-    machineAlias: String(options.machineAlias || '').trim(),
-    enabled: Boolean(options.enabled),
-    host: String(options.host || '').trim() || '127.0.0.1',
-    port: Number(options.port) || 17831
-  })
+  try {
+    const serverRes = await options.request('peer.updateServer', {
+      machineAlias: String(options.machineAlias || '').trim(),
+      enabled: Boolean(options.enabled),
+      host: String(options.host || '').trim() || '127.0.0.1',
+      port: Number(options.port) || 17831
+    })
 
-  return { savedToken, serverRes }
+    return { savedToken, serverRes }
+  } catch (err) {
+    if (savedToken && err && typeof err === 'object') {
+      err.savedToken = true
+    }
+    throw err
+  }
+}
+
+/**
+ * Ensures the currently selected `machineId` still exists in `machines`.
+ * When a selected remote peer is removed or disappears, resets back to `'all'`.
+ */
+export function reconcileSelectedMachine(query, machines) {
+  const currentId = String(query?.machineId || 'all')
+  if (currentId === 'all') {
+    return { query, changed: false }
+  }
+  const list = Array.isArray(machines) ? machines : []
+  const exists = list.some((m) => m && m.machineId === currentId)
+  if (exists) {
+    return { query, changed: false }
+  }
+  return {
+    query: { ...query, machineId: 'all' },
+    changed: true
+  }
+}
+
+/**
+ * Tracks monotonic dashboard request sequence numbers and in-flight count so out-of-order
+ * responses never overwrite newer queries and background updates arriving mid-flight are
+ * coalesced instead of dropped.
+ */
+export function createRequestSequencer() {
+  let latestSeq = 0
+  let inFlight = 0
+  let pendingBackground = false
+
+  return {
+    begin() {
+      latestSeq += 1
+      inFlight += 1
+      return { seq: latestSeq, inFlight }
+    },
+    isCurrent(seq) {
+      return seq === latestSeq
+    },
+    markPendingBackground() {
+      pendingBackground = true
+    },
+    end() {
+      inFlight = Math.max(0, inFlight - 1)
+      const shouldReplayPending = inFlight === 0 && pendingBackground
+      if (shouldReplayPending) {
+        pendingBackground = false
+      }
+      return { inFlight, shouldReplayPending }
+    },
+    get inFlight() {
+      return inFlight
+    }
+  }
+}
+
+/**
+ * Serializes async UI mutations (add/remove/toggle peers, custom paths, token generation)
+ * so overlapping clicks never read stale snapshots and overwrite each other.
+ */
+export function createAsyncQueue() {
+  let tail = Promise.resolve()
+  return {
+    enqueue(task) {
+      const next = tail.then(
+        () => task(),
+        () => task()
+      )
+      tail = next.then(
+        () => undefined,
+        () => undefined
+      )
+      return next
+    }
+  }
+}
+
+/**
+ * Copies text to the system clipboard.
+ * Order:
+ * 1. Synchronous `document.execCommand('copy')` (preserves user gesture in sandboxed iframes).
+ * 2. Async `navigator.clipboard.writeText(value)`.
+ * 3. Optional `env.fallbackCopy(value)` (e.g., worker OS clipboard RPC when iframe blocks all browser APIs).
+ */
+export async function copyTextToClipboard(text, env = {}) {
+  const value = String(text || '')
+  if (!value) return { ok: false, method: 'none' }
+
+  const nav = env.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined)
+  const doc = env.document ?? (typeof document !== 'undefined' ? document : undefined)
+
+  if (doc && typeof doc.createElement === 'function' && typeof doc.execCommand === 'function') {
+    const parent = doc.body || doc.documentElement
+    if (parent && typeof parent.appendChild === 'function') {
+      const ta = doc.createElement('textarea')
+      ta.value = value
+      ta.setAttribute('readonly', '')
+      ta.style.position = 'fixed'
+      ta.style.top = '0'
+      ta.style.left = '0'
+      ta.style.width = '1px'
+      ta.style.height = '1px'
+      ta.style.opacity = '0'
+      const prevActive = doc.activeElement
+      parent.appendChild(ta)
+      try {
+        ta.focus()
+        ta.select()
+        if (typeof ta.setSelectionRange === 'function') {
+          ta.setSelectionRange(0, value.length)
+        }
+        const copied = Boolean(doc.execCommand('copy'))
+        if (copied) {
+          return { ok: true, method: 'exec-command' }
+        }
+      } catch {
+        // Fall through
+      } finally {
+        if (ta.parentNode && typeof ta.parentNode.removeChild === 'function') {
+          ta.parentNode.removeChild(ta)
+        }
+        if (prevActive && typeof prevActive.focus === 'function') {
+          try {
+            prevActive.focus()
+          } catch {
+            // Ignore focus restoration error
+          }
+        }
+      }
+    }
+  }
+
+  if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(value)
+      return { ok: true, method: 'clipboard-api' }
+    } catch {
+      // Fall through to worker fallback
+    }
+  }
+
+  if (typeof env.fallbackCopy === 'function') {
+    try {
+      const ok = Boolean(await env.fallbackCopy(value))
+      if (ok) {
+        return { ok: true, method: 'worker-fallback' }
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  return { ok: false, method: 'none' }
 }
 
 export const PEER_TOKEN_MISMATCH_MESSAGE =

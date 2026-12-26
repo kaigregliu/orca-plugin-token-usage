@@ -281,7 +281,6 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
     const fallback = buildOrcaFallbackBuckets({
       enrichment,
       coveredSessionIds: new Set(['codex-1']),
-      enabledLocalProviders: new Set(['antigravity', 'codex', 'kimi', 'claude']),
       machineId: 'm1',
       platform: 'darwin'
     })
@@ -457,7 +456,6 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
     const fallback = buildOrcaFallbackBuckets({
       enrichment,
       coveredSessionIds: new Set(),
-      enabledLocalProviders: new Set(),
       machineId: 'm1',
       platform: 'darwin'
     })

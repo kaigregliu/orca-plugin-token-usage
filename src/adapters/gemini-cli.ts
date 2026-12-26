@@ -1,78 +1,38 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { PROVIDER_LABELS } from '../providers.ts'
-import type {
-  AggregatedBucket,
-  SourcePathHealth,
-  UsageOrigin,
-  UsageRecord
-} from '../types.ts'
+import type { UsageOrigin, UsageRecord } from '../types.ts'
 import {
   type AdapterScanContext,
   type AdapterScanResult,
-  type CachedFileEntry,
   type UsageAdapter,
   asRecord,
-  canonicalizeFilePath,
   fileStatFingerprint,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
-  parseTimestampMs,
-  recordsToCompactBuckets,
-  toNonNegInt
+  parseFirstTimestampMs,
+  scanSingleFileSources,
+  toNonNegInt,
+  walkFiles
 } from './index.ts'
 
 function isGeminiSessionJsonName(name: string): boolean {
   return name.startsWith('session-') && name.endsWith('.json')
 }
 
-function walkGeminiSessionFiles(rootPath: string): string[] {
-  try {
-    const st = fs.statSync(rootPath)
-    if (st.isFile()) {
-      return path.basename(rootPath).endsWith('.json') ? [rootPath] : []
-    }
-  } catch {
-    return []
-  }
-
-  const results: string[] = []
-  const baseName = path.basename(rootPath).toLowerCase()
-  if (baseName === 'chats') {
-    try {
-      for (const ent of fs.readdirSync(rootPath, { withFileTypes: true })) {
-        if (ent.isFile() && isGeminiSessionJsonName(ent.name)) {
-          results.push(path.join(rootPath, ent.name))
-        }
-      }
-    } catch {
-      return []
-    }
-    return results
-  }
-
-  const stack = [rootPath]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    const dirName = path.basename(dir).toLowerCase()
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-      } else if (ent.isFile() && isGeminiSessionJsonName(ent.name)) {
-        if (dirName === 'chats' || dir === rootPath) {
-          results.push(full)
-        }
-      }
-    }
-  }
-  return results
+function discoverGeminiSessionFiles(rootPath: string): string[] {
+  const isChatsRoot = path.basename(rootPath).toLowerCase() === 'chats'
+  return walkFiles(
+    rootPath,
+    (name, fullPath) => {
+      if (fullPath === rootPath) return name.toLowerCase().endsWith('.json')
+      if (!isGeminiSessionJsonName(name)) return false
+      const parentDir = path.dirname(fullPath)
+      return path.basename(parentDir).toLowerCase() === 'chats' || parentDir === rootPath
+    },
+    isChatsRoot ? { maxDepth: 0 } : undefined
+  )
 }
 
 function resolveProjectRootPath(sessionFilePath: string): string | null {
@@ -120,8 +80,8 @@ export function parseGeminiCliSessionFile(options: {
   }
 
   const sessionId = nonEmptyString(data.sessionId) ?? fallbackSessionId
-  const sessionFallbackTs = parseTimestampMs(
-    data.lastUpdated ?? data.startTime,
+  const sessionFallbackTs = parseFirstTimestampMs(
+    [data.lastUpdated, data.startTime],
     options.fallbackTimestampMs
   )
   const messages = Array.isArray(data.messages) ? data.messages : []
@@ -142,20 +102,17 @@ export function parseGeminiCliSessionFile(options: {
     if (!isModelTurn) continue
 
     const cacheReadTokens = toNonNegInt(tokens.cached)
-    const inputTokens = Math.max(0, rawInput - cacheReadTokens) + toNonNegInt(tokens.tool)
-    const outputTokens = rawOutput
-    const reasoningTokens = toNonNegInt(tokens.thoughts)
-    const cacheWriteTokens = 0
-
-    if (
-      inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
-      0
-    ) {
-      continue
+    const counts = {
+      inputTokens: Math.max(0, rawInput - cacheReadTokens) + toNonNegInt(tokens.tool),
+      cacheReadTokens,
+      cacheWriteTokens: 0,
+      outputTokens: rawOutput,
+      reasoningTokens: toNonNegInt(tokens.thoughts)
     }
+    if (!hasAnyTokens(counts)) continue
 
     const model = nonEmptyString(msg.model) ?? 'gemini-cli-unknown'
-    const timestampMs = parseTimestampMs(msg.timestamp, sessionFallbackTs)
+    const timestampMs = parseFirstTimestampMs([msg.timestamp], sessionFallbackTs)
     const msgId =
       nonEmptyString(msg.id) ??
       (typeof msg.id === 'number' && Number.isFinite(msg.id) ? String(msg.id) : undefined)
@@ -171,11 +128,7 @@ export function parseGeminiCliSessionFile(options: {
       projectName,
       model,
       timestampMs,
-      inputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      outputTokens,
-      reasoningTokens,
+      ...counts,
       granularity: 'turn',
       dedupKey: `gemini:${sessionId}:${msgId ?? idx}`
     })
@@ -189,122 +142,31 @@ export const geminiCliAdapter: UsageAdapter = {
   label: PROVIDER_LABELS.gemini,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
-    const allRecords: UsageRecord[] = []
-    const cachedBuckets: AggregatedBucket[] = []
-    const updatedCacheEntries: Record<string, CachedFileEntry> = {}
-    const activeFileKeys: string[] = []
-    const pathHealth: SourcePathHealth[] = []
-    const warnings: string[] = []
-    const seenSessionIds = new Set<string>()
-    const platform = ctx.platform as NodeJS.Platform
-
-    const candidatesByCanon = new Map<
-      string,
-      { filePath: string; src: (typeof ctx.sources)[number] }
-    >()
-
-    for (const src of ctx.sources) {
-      if (!src.exists) {
-        pathHealth.push({
-          id: src.id,
-          path: src.path,
-          label: src.label,
-          env: src.env,
-          origin: src.origin,
-          exists: false,
-          custom: src.custom,
-          fileCount: 0
-        })
-        continue
-      }
-
-      const files = walkGeminiSessionFiles(src.path)
-      pathHealth.push({
-        id: src.id,
-        path: src.path,
-        label: src.label,
-        env: src.env,
-        origin: src.origin,
-        exists: true,
-        custom: src.custom,
-        fileCount: files.length
-      })
-
-      for (const filePath of files) {
-        const canon = canonicalizeFilePath(filePath, platform)
-        if (!candidatesByCanon.has(canon)) {
-          candidatesByCanon.set(canon, { filePath, src })
-        }
-      }
-    }
-
-    const fileCount = candidatesByCanon.size
-
-    for (const [canon, { filePath, src }] of candidatesByCanon.entries()) {
-      let stat: fs.Stats
-      try {
-        stat = fs.statSync(filePath)
-      } catch {
-        continue
-      }
-
-      const projectRootFile = resolveProjectRootPath(filePath)
-      const auxFingerprint = projectRootFile ? fileStatFingerprint(projectRootFile) : '0:0'
-
-      const cacheKey = `gemini::${canon}`
-      activeFileKeys.push(cacheKey)
-      const cached = ctx.cache[cacheKey]
-      if (
-        cached &&
-        cached.mtimeMs === stat.mtimeMs &&
-        cached.size === stat.size &&
-        (cached.auxFingerprint ?? '') === auxFingerprint
-      ) {
-        cachedBuckets.push(...cached.buckets)
-        for (const b of cached.buckets) {
-          for (const sid of b.sessionIds) seenSessionIds.add(sid)
-        }
-        for (const w of cached.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        continue
-      }
-
-      const workspacePath = readProjectRootWorkspace(projectRootFile)
-      const parsed = parseGeminiCliSessionFile({
-        filePath,
-        origin: src.origin,
-        machineId: ctx.machineId,
-        platform: ctx.platform,
-        env: src.env,
-        workspacePath,
-        fallbackTimestampMs: stat.mtimeMs
-      })
-      allRecords.push(...parsed.records)
-      if (parsed.records.length > 0) seenSessionIds.add(parsed.sessionId)
-      for (const w of parsed.warnings) {
-        if (!warnings.includes(w)) warnings.push(w)
-      }
-      updatedCacheEntries[cacheKey] = {
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        auxFingerprint,
-        sessionCount: parsed.records.length > 0 ? 1 : 0,
-        buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
-        warnings: parsed.warnings
-      }
-    }
-
-    return {
+    return scanSingleFileSources({
       provider: 'gemini',
-      records: allRecords,
-      cachedBuckets,
-      updatedCacheEntries,
-      activeFileKeys,
-      pathHealth,
-      fileCount,
-      sessionCount: seenSessionIds.size,
-      warnings
-    }
+      ctx,
+      discoverFiles: (src) => discoverGeminiSessionFiles(src.path),
+      getAuxFingerprint: (_src, filePath) => {
+        const projectRootFile = resolveProjectRootPath(filePath)
+        return projectRootFile ? fileStatFingerprint(projectRootFile) : '0:0'
+      },
+      parseFile: async ({ src, filePath, stat }) => {
+        const workspacePath = readProjectRootWorkspace(resolveProjectRootPath(filePath))
+        const parsed = parseGeminiCliSessionFile({
+          filePath,
+          origin: src.origin,
+          machineId: ctx.machineId,
+          platform: ctx.platform,
+          env: src.env,
+          workspacePath,
+          fallbackTimestampMs: stat.mtimeMs
+        })
+        return {
+          records: parsed.records,
+          sessionIds: parsed.records.length > 0 ? [parsed.sessionId] : [],
+          warnings: parsed.warnings
+        }
+      }
+    })
   }
 }

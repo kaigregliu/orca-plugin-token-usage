@@ -43,14 +43,59 @@ export declare function computeHeatmapMonthLabels(
 export declare function formatSuggestedHostLabel(host: string): string
 
 export declare function savePeerServerWithOptionalToken<TRes = unknown>(options: {
-  request: (method: string, input?: unknown) => Promise<TRes>
+  request: (method: 'peer.setToken' | 'peer.updateServer', input?: unknown) => Promise<TRes>
   machineAlias: string
   enabled: boolean
   host: string
   port: number
   pendingToken: string
   lastGeneratedToken: string
+  onTokenSaved?: () => void
 }): Promise<{ savedToken: boolean; serverRes: TRes }>
+
+export declare function reconcileSelectedMachine<TQuery extends { machineId: string }>(
+  query: TQuery,
+  machines: ReadonlyArray<{ machineId?: string }> | undefined
+): { query: TQuery; changed: boolean }
+
+export interface RequestSequencer {
+  begin(): { seq: number; inFlight: number }
+  isCurrent(seq: number): boolean
+  markPendingBackground(): void
+  end(): { inFlight: number; shouldReplayPending: boolean }
+  readonly inFlight: number
+}
+
+export declare function createRequestSequencer(): RequestSequencer
+
+export interface AsyncQueue {
+  enqueue<T>(task: () => Promise<T>): Promise<T>
+}
+
+export declare function createAsyncQueue(): AsyncQueue
+
+export declare function copyTextToClipboard(
+  text: string,
+  env?: {
+    navigator?: { clipboard?: { writeText?: (text: string) => Promise<void> } }
+    document?: {
+      body?: { appendChild: (node: unknown) => void } | null
+      documentElement?: { appendChild: (node: unknown) => void } | null
+      activeElement?: { focus?: () => void } | null
+      createElement?: (tag: string) => {
+        value: string
+        style: Record<string, string>
+        parentNode?: { removeChild: (node: unknown) => void } | null
+        setAttribute: (name: string, val: string) => void
+        focus: () => void
+        select: () => void
+        setSelectionRange?: (start: number, end: number) => void
+      }
+      execCommand?: (cmd: string) => boolean
+    }
+    fallbackCopy?: (text: string) => Promise<boolean>
+  }
+): Promise<{ ok: boolean; method: 'clipboard-api' | 'exec-command' | 'worker-fallback' | 'none' }>
 
 export declare const PEER_TOKEN_MISMATCH_MESSAGE: string
 

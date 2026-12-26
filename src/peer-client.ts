@@ -520,11 +520,15 @@ export async function pullRemotePeers(options: {
           }
         }
 
+        const rawAlias =
+          body && typeof body === 'object' && !Array.isArray(body) && typeof (body as Record<string, unknown>).alias === 'string'
+            ? ((body as Record<string, unknown>).alias as string).trim()
+            : ''
         const now = Date.now()
         const fresh: CachedPeerSnapshot = {
           peerId: peer.id,
           machineId: validated.machineId,
-          alias: validated.alias || peer.name,
+          alias: rawAlias || peer.name || validated.machineId,
           platform: validated.platform,
           lastSyncedAt: now,
           buckets: validated.buckets
@@ -602,7 +606,10 @@ export function parseOrcaEnvironmentsJson(
     try {
       const u = new URL(endpointStr)
       if (!u.hostname) continue
-      const host = u.hostname.includes(':') ? `[${u.hostname}]` : u.hostname
+      const host =
+        u.hostname.includes(':') && !u.hostname.startsWith('[')
+          ? `[${u.hostname}]`
+          : u.hostname
       peers.push({
         environmentId: env.id || env.name,
         name: env.name,
@@ -703,23 +710,8 @@ export function resolveOrcaCliCandidates(
     addWithWinSiblingExe(cleaned, hasSep)
   }
 
-  // 2. PATH entries (prefer .exe over .cmd/.bat on Windows)
-  const rawPath = getEnvCaseInsensitive(env, 'PATH', isWin) ?? ''
-  const pathSep = isWin ? ';' : ':'
-  for (const rawDir of rawPath.split(pathSep)) {
-    const dir = stripOuterQuotes(rawDir)
-    if (!dir) continue
-    if (isWin) {
-      add(pathMod.join(dir, 'orca.exe'), true)
-      add(pathMod.join(dir, 'orca.cmd'), true)
-      add(pathMod.join(dir, 'orca.bat'), true)
-    } else {
-      add(pathMod.join(dir, 'orca'), true)
-    }
-  }
-
-  // 3. Relative to process.execPath (handles Orca desktop app & bundled worker runtimes)
-  if (execPath) {
+  const addExecPathCandidates = (): void => {
+    if (!execPath) return
     let cur = pathMod.dirname(execPath)
     for (let depth = 0; depth < 6 && cur; depth++) {
       if (isWin) {
@@ -740,6 +732,38 @@ export function resolveOrcaCliCandidates(
       if (!parent || parent === cur) break
       cur = parent
     }
+  }
+
+  // On Linux, prefer Orca's own execPath-relative CLI and `orca-ide` before generic PATH/system
+  // `/usr/bin/orca` (which is the GNOME screen reader on Ubuntu/Fedora desktops).
+  if (!isWin && platform !== 'darwin') {
+    addExecPathCandidates()
+  }
+
+  // 2. PATH entries (prefer .exe over .cmd/.bat on Windows; prefer orca-ide on Linux)
+  const rawPath = getEnvCaseInsensitive(env, 'PATH', isWin) ?? ''
+  const pathSep = isWin ? ';' : ':'
+  for (const rawDir of rawPath.split(pathSep)) {
+    const dir = stripOuterQuotes(rawDir)
+    if (!dir) continue
+    if (isWin) {
+      add(pathMod.join(dir, 'orca.exe'), true)
+      add(pathMod.join(dir, 'orca.cmd'), true)
+      add(pathMod.join(dir, 'orca.bat'), true)
+    } else if (platform === 'darwin') {
+      add(pathMod.join(dir, 'orca'), true)
+    } else {
+      add(pathMod.join(dir, 'orca-ide'), true)
+      const orcaInDir = pathMod.join(dir, 'orca')
+      if (orcaInDir !== '/usr/bin/orca' && orcaInDir !== '/bin/orca') {
+        add(orcaInDir, true)
+      }
+    }
+  }
+
+  // 3. Relative to process.execPath (handles Orca desktop app & bundled worker runtimes)
+  if (isWin || platform === 'darwin') {
+    addExecPathCandidates()
   }
 
   // 4. Well-known platform install locations
@@ -780,11 +804,13 @@ export function resolveOrcaCliCandidates(
     }
   } else {
     const linuxCandidates = [
-      '/usr/local/bin/orca',
-      '/usr/bin/orca',
+      homeDir ? pathMod.join(homeDir, '.local', 'bin', 'orca-ide') : '',
       homeDir ? pathMod.join(homeDir, '.local', 'bin', 'orca') : '',
       '/opt/Orca/resources/bin/orca',
-      '/opt/orca/resources/bin/orca'
+      '/opt/orca/resources/bin/orca',
+      '/usr/local/bin/orca-ide',
+      '/usr/local/bin/orca',
+      '/usr/bin/orca-ide'
     ]
     for (const c of linuxCandidates) {
       if (c) add(c, true)
@@ -795,8 +821,10 @@ export function resolveOrcaCliCandidates(
   if (isWin) {
     add('orca.exe', false)
     add('orca', false)
-  } else {
+  } else if (platform === 'darwin') {
     add('orca', false)
+  } else {
+    add('orca-ide', false)
   }
 
   return candidates

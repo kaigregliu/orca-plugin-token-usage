@@ -1,25 +1,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { PROVIDER_LABELS } from '../providers.ts'
-import type {
-  AggregatedBucket,
-  SourcePathHealth,
-  UsageOrigin,
-  UsageRecord
-} from '../types.ts'
+import type { UsageOrigin, UsageRecord } from '../types.ts'
 import {
   type AdapterScanContext,
   type AdapterScanResult,
-  type CachedFileEntry,
   type UsageAdapter,
   asRecord,
-  canonicalizeFilePath,
   fileStatFingerprint,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
+  normalizeInclusiveUsage,
+  parseFirstTimestampMs,
   parseTimestampMs,
-  recordsToCompactBuckets,
-  toNonNegInt
+  scanSingleFileSources,
+  toNonNegInt,
+  walkFiles
 } from './index.ts'
 
 export type ClineFamilyProvider = 'cline' | 'roocode' | 'kilocode'
@@ -42,9 +39,10 @@ function resolveTaskHistoryPath(rootPath: string): string | null {
       const taskDir = path.dirname(rootPath)
       const tasksDir = path.dirname(taskDir)
       if (path.basename(tasksDir).toLowerCase() === 'tasks') {
-        return path.join(path.dirname(tasksDir), 'state', 'taskHistory.json')
+        return path.resolve(taskDir, '..', '..', 'state', 'taskHistory.json')
       }
-      return null
+      const fallback = path.resolve(taskDir, '..', '..', 'state', 'taskHistory.json')
+      return fs.existsSync(fallback) ? fallback : null
     }
   } catch {
     return null
@@ -53,7 +51,13 @@ function resolveTaskHistoryPath(rootPath: string): string | null {
   if (path.basename(rootPath).toLowerCase() === 'tasks') {
     return path.join(path.dirname(rootPath), 'state', 'taskHistory.json')
   }
-  return path.join(rootPath, 'state', 'taskHistory.json')
+  if (path.basename(path.dirname(rootPath)).toLowerCase() === 'tasks') {
+    return path.resolve(rootPath, '..', '..', 'state', 'taskHistory.json')
+  }
+  const direct = path.join(rootPath, 'state', 'taskHistory.json')
+  if (fs.existsSync(direct)) return direct
+  const fromTaskDir = path.resolve(rootPath, '..', '..', 'state', 'taskHistory.json')
+  return fs.existsSync(fromTaskDir) ? fromTaskDir : direct
 }
 
 function loadTaskHistory(rootPath: string): TaskHistoryBundle {
@@ -98,7 +102,7 @@ function loadTaskHistory(rootPath: string): TaskHistoryBundle {
   return { byTaskId, fingerprint }
 }
 
-function walkClineUiMessageFiles(rootPath: string): string[] {
+function discoverClineUiMessageFiles(rootPath: string): string[] {
   try {
     const st = fs.statSync(rootPath)
     if (st.isFile()) {
@@ -110,27 +114,7 @@ function walkClineUiMessageFiles(rootPath: string): string[] {
 
   const tasksSubdir = path.join(rootPath, 'tasks')
   const scanRoot = fs.existsSync(tasksSubdir) ? tasksSubdir : rootPath
-
-  const out: string[] = []
-  const stack = [scanRoot]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-      } else if (ent.isFile() && ent.name === 'ui_messages.json') {
-        out.push(full)
-      }
-    }
-  }
-  return out
+  return walkFiles(scanRoot, (name) => name === 'ui_messages.json')
 }
 
 interface TaskModelUsageEntry {
@@ -173,7 +157,7 @@ function resolveModelFromTaskMetadata(
       break
     }
   }
-  return best ?? entries[entries.length - 1]?.modelId
+  return best ?? entries[0]?.modelId
 }
 
 export function parseClineUiMessagesFile(options: {
@@ -225,31 +209,48 @@ export function parseClineUiMessagesFile(options: {
     if (!info) continue
 
     const rawTokensIn = toNonNegInt(info.tokensIn)
-    const outputTokens = toNonNegInt(info.tokensOut)
+    const rawTokensOut = toNonNegInt(info.tokensOut)
     const cacheReadTokens = toNonNegInt(info.cacheReads)
     const cacheWriteTokens = toNonNegInt(info.cacheWrites)
     const reasoningTokens = toNonNegInt(info.reasoningTokens)
-
-    if (
-      rawTokensIn + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens ===
-      0
-    ) {
-      continue
-    }
-
+    const rawTotal = toNonNegInt(info.totalTokens)
     const apiProtocol = nonEmptyString(info.apiProtocol)?.toLowerCase()
-    const rawTotal = typeof info.totalTokens === 'number' ? info.totalTokens : undefined
-    const isOpenAiInclusive =
-      apiProtocol === 'openai' ||
-      (rawTotal !== undefined &&
-        rawTokensIn + outputTokens === rawTotal &&
-        cacheReadTokens > 0 &&
-        rawTokensIn >= cacheReadTokens)
-    const inputTokens = isOpenAiInclusive
-      ? Math.max(0, rawTokensIn - cacheReadTokens)
-      : rawTokensIn
 
-    const timestampMs = parseTimestampMs(entry.ts ?? taskMeta?.ts, options.fallbackTimestampMs)
+    const counts =
+      rawTotal > 0
+        ? normalizeInclusiveUsage({
+            inputTokens: rawTokensIn,
+            outputTokens: rawTokensOut,
+            cacheReadTokens,
+            cacheWriteTokens,
+            reasoningTokens,
+            totalTokens: rawTotal
+          })
+        : apiProtocol === 'openai'
+          ? {
+              inputTokens:
+                rawTokensIn >= cacheReadTokens + cacheWriteTokens
+                  ? rawTokensIn - cacheReadTokens - cacheWriteTokens
+                  : Math.max(0, rawTokensIn - cacheReadTokens),
+              cacheReadTokens,
+              cacheWriteTokens,
+              outputTokens: rawTokensOut,
+              reasoningTokens
+            }
+          : {
+              inputTokens: rawTokensIn,
+              cacheReadTokens,
+              cacheWriteTokens,
+              outputTokens: rawTokensOut,
+              reasoningTokens
+            }
+
+    if (!hasAnyTokens(counts)) continue
+
+    const timestampMs = parseFirstTimestampMs(
+      [entry.ts, taskMeta?.ts],
+      options.fallbackTimestampMs
+    )
     const model =
       nonEmptyString(info.model) ??
       nonEmptyString(info.modelId) ??
@@ -274,11 +275,7 @@ export function parseClineUiMessagesFile(options: {
       projectName: inferProjectNameFromPath(workspacePath),
       model,
       timestampMs,
-      inputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      outputTokens,
-      reasoningTokens,
+      ...counts,
       granularity: 'turn',
       dedupKey: `${options.provider}:${taskId}:${tsKey}`
     })
@@ -298,129 +295,46 @@ export function createClineFamilyAdapter(config: {
     label,
 
     async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
-      const allRecords: UsageRecord[] = []
-      const cachedBuckets: AggregatedBucket[] = []
-      const updatedCacheEntries: Record<string, CachedFileEntry> = {}
-      const activeFileKeys: string[] = []
-      const pathHealth: SourcePathHealth[] = []
-      const warnings: string[] = []
-      const seenSessionIds = new Set<string>()
-      const platform = ctx.platform as NodeJS.Platform
-
-      const candidatesByCanon = new Map<
-        string,
-        {
-          filePath: string
-          src: (typeof ctx.sources)[number]
-          taskHistory: TaskHistoryBundle
+      const taskHistoryCache = new Map<string, TaskHistoryBundle>()
+      const getTaskHistory = (rootPath: string): TaskHistoryBundle => {
+        let bundle = taskHistoryCache.get(rootPath)
+        if (!bundle) {
+          bundle = loadTaskHistory(rootPath)
+          taskHistoryCache.set(rootPath, bundle)
         }
-      >()
-
-      for (const src of ctx.sources) {
-        if (!src.exists) {
-          pathHealth.push({
-            id: src.id,
-            path: src.path,
-            label: src.label,
-            env: src.env,
-            origin: src.origin,
-            exists: false,
-            custom: src.custom,
-            fileCount: 0
-          })
-          continue
-        }
-
-        const taskHistory = loadTaskHistory(src.path)
-        const files = walkClineUiMessageFiles(src.path)
-        pathHealth.push({
-          id: src.id,
-          path: src.path,
-          label: src.label,
-          env: src.env,
-          origin: src.origin,
-          exists: true,
-          custom: src.custom,
-          fileCount: files.length
-        })
-
-        for (const filePath of files) {
-          const canon = canonicalizeFilePath(filePath, platform)
-          if (!candidatesByCanon.has(canon)) {
-            candidatesByCanon.set(canon, { filePath, src, taskHistory })
-          }
-        }
+        return bundle
       }
 
-      const fileCount = candidatesByCanon.size
-
-      for (const [canon, { filePath, src, taskHistory }] of candidatesByCanon.entries()) {
-        let stat: fs.Stats
-        try {
-          stat = fs.statSync(filePath)
-        } catch {
-          continue
-        }
-
-        const taskMetaFp = fileStatFingerprint(
-          path.join(path.dirname(filePath), 'task_metadata.json')
-        )
-        const auxFingerprint = `${taskHistory.fingerprint}|${taskMetaFp}`
-        const cacheKey = `${provider}::${canon}`
-        activeFileKeys.push(cacheKey)
-        const cached = ctx.cache[cacheKey]
-        if (
-          cached &&
-          cached.mtimeMs === stat.mtimeMs &&
-          cached.size === stat.size &&
-          (cached.auxFingerprint ?? '') === auxFingerprint
-        ) {
-          cachedBuckets.push(...cached.buckets)
-          for (const b of cached.buckets) {
-            for (const sid of b.sessionIds) seenSessionIds.add(sid)
-          }
-          for (const w of cached.warnings) {
-            if (!warnings.includes(w)) warnings.push(w)
-          }
-          continue
-        }
-
-        const parsed = parseClineUiMessagesFile({
-          provider,
-          filePath,
-          origin: src.origin,
-          machineId: ctx.machineId,
-          platform: ctx.platform,
-          env: src.env,
-          taskHistoryById: taskHistory.byTaskId,
-          fallbackTimestampMs: stat.mtimeMs
-        })
-        allRecords.push(...parsed.records)
-        if (parsed.records.length > 0) seenSessionIds.add(parsed.taskId)
-        for (const w of parsed.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        updatedCacheEntries[cacheKey] = {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          auxFingerprint,
-          sessionCount: parsed.records.length > 0 ? 1 : 0,
-          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
-          warnings: parsed.warnings
-        }
-      }
-
-      return {
+      return scanSingleFileSources({
         provider,
-        records: allRecords,
-        cachedBuckets,
-        updatedCacheEntries,
-        activeFileKeys,
-        pathHealth,
-        fileCount,
-        sessionCount: seenSessionIds.size,
-        warnings
-      }
+        ctx,
+        discoverFiles: (src) => discoverClineUiMessageFiles(src.path),
+        getAuxFingerprint: (src, filePath) => {
+          const taskHistory = getTaskHistory(src.path)
+          const taskMetaFp = fileStatFingerprint(
+            path.join(path.dirname(filePath), 'task_metadata.json')
+          )
+          return `${taskHistory.fingerprint}|${taskMetaFp}`
+        },
+        parseFile: async ({ src, filePath, stat }) => {
+          const taskHistory = getTaskHistory(src.path)
+          const parsed = parseClineUiMessagesFile({
+            provider,
+            filePath,
+            origin: src.origin,
+            machineId: ctx.machineId,
+            platform: ctx.platform,
+            env: src.env,
+            taskHistoryById: taskHistory.byTaskId,
+            fallbackTimestampMs: stat.mtimeMs
+          })
+          return {
+            records: parsed.records,
+            sessionIds: parsed.records.length > 0 ? [parsed.taskId] : [],
+            warnings: parsed.warnings
+          }
+        }
+      })
     }
   }
 }

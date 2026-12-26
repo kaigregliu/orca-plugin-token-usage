@@ -16,10 +16,18 @@ import {
   type AdapterScanResult,
   type CachedFileEntry,
   type UsageAdapter,
+  buildFileCacheKey,
+  canonicalizeFilePath,
   fileStatFingerprint,
   inferProjectNameFromPath,
-  recordsToCompactBuckets
+  nonEmptyString,
+  parseTimestampMs,
+  readWalStats,
+  recordsToCompactBuckets,
+  walkFiles
 } from './index.ts'
+
+const MIN_VALID_SUMMARY_TIMESTAMP_MS = 946_684_800_000 // 2000-01-01T00:00:00Z
 
 interface ConversationSummaryMeta {
   conversationId: string
@@ -72,18 +80,16 @@ function parseWorkspaceUris(raw: unknown): string | undefined {
   return undefined
 }
 
-function parseDateTimeMs(raw: unknown): number | undefined {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw)
+function resolveSummariesRootDir(sourcePath: string): string {
+  try {
+    if (fs.statSync(sourcePath).isFile()) {
+      const parent = path.dirname(sourcePath)
+      return path.basename(parent) === 'conversations' ? path.dirname(parent) : parent
+    }
+  } catch {
+    // Ignore stat errors; fall back to sourcePath
   }
-  if (typeof raw !== 'string' || !raw.trim()) return undefined
-  const normalized = raw
-    .trim()
-    .replace(' ', 'T')
-    .replace(/\.(\d{3})\d+/, '.$1')
-  const ms = Date.parse(normalized)
-  if (Number.isNaN(ms) || ms < 946_684_800_000) return undefined
-  return ms
+  return sourcePath
 }
 
 function getSummariesFingerprint(rootDir: string): string {
@@ -99,8 +105,9 @@ function getSummariesFingerprint(rootDir: string): string {
 async function readConversationSummaries(
   rootDir: string,
   warnings: string[]
-): Promise<Map<string, ConversationSummaryMeta>> {
+): Promise<{ summaries: Map<string, ConversationSummaryMeta>; ok: boolean }> {
   const map = new Map<string, ConversationSummaryMeta>()
+  let ok = true
   const candidates = [
     path.join(rootDir, 'conversation_summaries.db'),
     path.join(rootDir, 'conversations', 'conversation_summaries.db')
@@ -120,29 +127,31 @@ async function readConversationSummaries(
           'SELECT conversation_id, last_modified_time, workspace_uris, parent_conversation_id, source FROM conversation_summaries'
         )
         for (const r of rows) {
-          const id = typeof r.conversation_id === 'string' ? r.conversation_id.trim() : ''
+          const id = nonEmptyString(r.conversation_id)
           if (!id) continue
-          const parentId =
-            typeof r.parent_conversation_id === 'string' && r.parent_conversation_id.trim()
-              ? r.parent_conversation_id.trim()
-              : undefined
+          const rawModified =
+            typeof r.last_modified_time === 'string'
+              ? r.last_modified_time.trim().replace(' ', 'T')
+              : r.last_modified_time
+          const parsedModified = parseTimestampMs(rawModified, -1)
           map.set(id, {
             conversationId: id,
-            lastModifiedMs: parseDateTimeMs(r.last_modified_time),
+            lastModifiedMs:
+              parsedModified >= MIN_VALID_SUMMARY_TIMESTAMP_MS ? parsedModified : undefined,
             workspacePath: parseWorkspaceUris(r.workspace_uris),
-            parentConversationId: parentId,
+            parentConversationId: nonEmptyString(r.parent_conversation_id),
             source: typeof r.source === 'string' ? r.source : undefined
           })
         }
       })
     } catch (err) {
       if (err instanceof SqliteBackendUnavailableError) throw err
-      warnings.push(
-        `Could not read Antigravity summaries DB (${path.basename(candidate)}): ${err instanceof Error ? err.message : String(err)}`
-      )
+      ok = false
+      const msg = `Could not read Antigravity summaries DB (${path.basename(candidate)}): ${err instanceof Error ? err.message : String(err)}`
+      if (!warnings.includes(msg)) warnings.push(msg)
     }
   }
-  return map
+  return { summaries: map, ok }
 }
 
 export async function parseAntigravityConversationDb(options: {
@@ -269,17 +278,32 @@ export async function parseAntigravityConversationDb(options: {
   return { records, warnings }
 }
 
-function listConversationDbs(rootDir: string): string[] {
-  const convDir = path.join(rootDir, 'conversations')
-  const targetDir = fs.existsSync(convDir) ? convDir : rootDir
+function listConversationDbs(sourcePath: string): string[] {
+  let targetPath = sourcePath
   try {
-    return fs
-      .readdirSync(targetDir)
-      .filter((f) => f.endsWith('.db') && f !== 'conversation_summaries.db')
-      .map((f) => path.join(targetDir, f))
+    const st = fs.statSync(sourcePath)
+    if (st.isDirectory()) {
+      const convDir = path.join(sourcePath, 'conversations')
+      if (fs.existsSync(convDir) && fs.statSync(convDir).isDirectory()) {
+        targetPath = convDir
+      }
+    }
   } catch {
     return []
   }
+
+  return walkFiles(
+    targetPath,
+    (fileName) => {
+      const lower = fileName.toLowerCase()
+      return lower.endsWith('.db') && lower !== 'conversation_summaries.db'
+    },
+    {
+      maxDepth: 2,
+      matchDir: (dirName) =>
+        dirName !== 'brain' && dirName !== 'node_modules' && dirName !== '.git'
+    }
+  )
 }
 
 function summaryMetaFingerprint(meta: ConversationSummaryMeta | undefined): string {
@@ -299,11 +323,14 @@ export const antigravityAdapter: UsageAdapter = {
     const pathHealth: SourcePathHealth[] = []
     const warnings: string[] = []
     const seenSessionIds = new Set<string>()
+    const platform = ctx.platform as NodeJS.Platform
     let fileCount = 0
 
     interface CandidateDb {
       src: (typeof ctx.sources)[number]
+      rootKey: string
       dbPath: string
+      canonPath: string
       conversationId: string
       stat: fs.Stats
       walMtimeMs: number
@@ -311,9 +338,15 @@ export const antigravityAdapter: UsageAdapter = {
       origin: UsageOrigin
     }
 
+    interface RootSummaryState {
+      rootDir: string
+      sumCacheKey: string
+      curFp: string
+      changed: boolean
+    }
+
     const bestByConversationId = new Map<string, CandidateDb>()
-    const summariesFpByRoot = new Map<string, string>()
-    const summariesChangedByRoot = new Map<string, boolean>()
+    const rootStates = new Map<string, RootSummaryState>()
 
     for (const src of ctx.sources) {
       if (!src.exists) {
@@ -342,24 +375,20 @@ export const antigravityAdapter: UsageAdapter = {
         fileCount: dbFiles.length
       })
 
-      if (!summariesFpByRoot.has(src.path)) {
-        const curFp = getSummariesFingerprint(src.path)
-        summariesFpByRoot.set(src.path, curFp)
-        const sumCacheKey = `ag-sum::${src.path}`
+      const summariesRootDir = resolveSummariesRootDir(src.path)
+      const rootKey = `${src.env}::${canonicalizeFilePath(summariesRootDir, platform)}`
+      if (!rootStates.has(rootKey)) {
+        const curFp = getSummariesFingerprint(summariesRootDir)
+        const sumCacheKey = `ag-sum::${rootKey}`
         activeFileKeys.push(sumCacheKey)
         const prevSumEntry = ctx.cache[sumCacheKey]
         const changed = !prevSumEntry || (prevSumEntry.auxFingerprint ?? '') !== curFp
-        summariesChangedByRoot.set(src.path, changed)
-        if (changed) {
-          updatedCacheEntries[sumCacheKey] = {
-            mtimeMs: 0,
-            size: 0,
-            auxFingerprint: curFp,
-            sessionCount: 0,
-            buckets: [],
-            warnings: []
-          }
-        }
+        rootStates.set(rootKey, {
+          rootDir: summariesRootDir,
+          sumCacheKey,
+          curFp,
+          changed
+        })
       }
 
       for (const dbPath of dbFiles) {
@@ -369,19 +398,14 @@ export const antigravityAdapter: UsageAdapter = {
         } catch {
           continue
         }
-        let walMtimeMs = 0
-        let walSize = 0
-        try {
-          const walStat = fs.statSync(`${dbPath}-wal`)
-          walMtimeMs = walStat.mtimeMs
-          walSize = walStat.size
-        } catch {
-          // No active WAL file
-        }
-        const conversationId = path.basename(dbPath, '.db')
+        const { walMtimeMs, walSize } = readWalStats(dbPath)
+        const canonPath = canonicalizeFilePath(dbPath, platform)
+        const conversationId = path.basename(dbPath, path.extname(dbPath))
         const candidate: CandidateDb = {
           src,
+          rootKey,
           dbPath,
+          canonPath,
           conversationId,
           stat,
           walMtimeMs,
@@ -414,31 +438,52 @@ export const antigravityAdapter: UsageAdapter = {
     fileCount = bestByConversationId.size
 
     const summariesByRoot = new Map<string, Map<string, ConversationSummaryMeta>>()
+    const summariesFailedRoots = new Set<string>()
+    const failedConvRoots = new Set<string>()
     let sqliteUnavailable = false
 
     const ensureSummariesForRoot = async (
-      rootDir: string
+      rootKey: string
     ): Promise<Map<string, ConversationSummaryMeta>> => {
-      let existing = summariesByRoot.get(rootDir)
+      const existing = summariesByRoot.get(rootKey)
       if (existing) return existing
+      const rootState = rootStates.get(rootKey)
+      if (!rootState) {
+        const empty = new Map<string, ConversationSummaryMeta>()
+        summariesByRoot.set(rootKey, empty)
+        return empty
+      }
       try {
-        existing = await readConversationSummaries(rootDir, warnings)
+        const res = await readConversationSummaries(rootState.rootDir, warnings)
+        if (!res.ok) {
+          summariesFailedRoots.add(rootKey)
+        }
+        summariesByRoot.set(rootKey, res.summaries)
+        return res.summaries
       } catch (err) {
+        summariesFailedRoots.add(rootKey)
         if (err instanceof SqliteBackendUnavailableError) {
           if (!warnings.includes(err.message)) warnings.push(err.message)
           sqliteUnavailable = true
-          existing = new Map()
-        } else {
-          existing = new Map()
         }
+        const empty = new Map<string, ConversationSummaryMeta>()
+        summariesByRoot.set(rootKey, empty)
+        return empty
       }
-      summariesByRoot.set(rootDir, existing)
-      return existing
+    }
+
+    const replayCached = (cached: CachedFileEntry, conversationId: string) => {
+      cachedBuckets.push(...cached.buckets)
+      if (cached.sessionCount > 0) seenSessionIds.add(conversationId)
+      for (const w of cached.warnings) {
+        if (!warnings.includes(w)) warnings.push(w)
+      }
     }
 
     for (const candidate of bestByConversationId.values()) {
-      const { src, dbPath, conversationId, stat, walMtimeMs, walSize, origin } = candidate
-      const cacheKey = `ag::${origin}::${dbPath}`
+      const { src, rootKey, dbPath, canonPath, conversationId, stat, walMtimeMs, walSize, origin } =
+        candidate
+      const cacheKey = buildFileCacheKey('antigravity', origin, src.env, canonPath)
       activeFileKeys.push(cacheKey)
       const cached = ctx.cache[cacheKey]
 
@@ -450,19 +495,33 @@ export const antigravityAdapter: UsageAdapter = {
         (cached!.walSize ?? 0) === walSize
 
       // Fast path: neither the DB file nor its root's conversation_summaries.db changed
-      if (fileStatsMatch && !summariesChangedByRoot.get(src.path)) {
-        cachedBuckets.push(...cached!.buckets)
-        if (cached!.sessionCount > 0) seenSessionIds.add(conversationId)
-        for (const w of cached!.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
+      if (fileStatsMatch && !rootStates.get(rootKey)?.changed) {
+        replayCached(cached!, conversationId)
         continue
       }
 
-      if (sqliteUnavailable) continue
+      if (sqliteUnavailable) {
+        if (fileStatsMatch) {
+          replayCached(cached!, conversationId)
+        }
+        failedConvRoots.add(rootKey)
+        continue
+      }
 
-      const summaries = await ensureSummariesForRoot(src.path)
-      if (sqliteUnavailable) continue
+      const summaries = await ensureSummariesForRoot(rootKey)
+      if (sqliteUnavailable) {
+        if (fileStatsMatch) {
+          replayCached(cached!, conversationId)
+        }
+        failedConvRoots.add(rootKey)
+        continue
+      }
+
+      // If summaries DB failed to read, avoid clobbering already-cached metadata for unchanged files
+      if (summariesFailedRoots.has(rootKey) && fileStatsMatch) {
+        replayCached(cached!, conversationId)
+        continue
+      }
 
       const summary = summaries.get(conversationId)
       const perConvSummaryFp = summaryMetaFingerprint(summary)
@@ -470,11 +529,7 @@ export const antigravityAdapter: UsageAdapter = {
       // Per-conversation summary check: if conversation_summaries.db changed for another conversation,
       // this conversation's own summary metadata is unchanged -> keep cache hit without re-parsing DB!
       if (fileStatsMatch && (cached!.auxFingerprint ?? '') === perConvSummaryFp) {
-        cachedBuckets.push(...cached!.buckets)
-        if (cached!.sessionCount > 0) seenSessionIds.add(conversationId)
-        for (const w of cached!.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
+        replayCached(cached!, conversationId)
         continue
       }
 
@@ -505,14 +560,33 @@ export const antigravityAdapter: UsageAdapter = {
           warnings: parsed.warnings
         }
       } catch (err) {
+        failedConvRoots.add(rootKey)
         if (err instanceof SqliteBackendUnavailableError) {
           if (!warnings.includes(err.message)) warnings.push(err.message)
           sqliteUnavailable = true
-          break
+          continue
         }
         warnings.push(
           `Antigravity DB parse failed (${conversationId}): ${err instanceof Error ? err.message : String(err)}`
         )
+      }
+    }
+
+    // Commit per-root summary fingerprints ONLY after summaries and all conversation DBs under that root succeeded
+    for (const [rootKey, state] of rootStates.entries()) {
+      if (
+        state.changed &&
+        !summariesFailedRoots.has(rootKey) &&
+        !failedConvRoots.has(rootKey)
+      ) {
+        updatedCacheEntries[state.sumCacheKey] = {
+          mtimeMs: 0,
+          size: 0,
+          auxFingerprint: state.curFp,
+          sessionCount: 0,
+          buckets: [],
+          warnings: []
+        }
       }
     }
 

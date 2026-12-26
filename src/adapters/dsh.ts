@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -15,41 +16,22 @@ import {
   type CachedFileEntry,
   type UsageAdapter,
   asRecord,
+  buildFileCacheKey,
   canonicalizeFilePath,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
-  parseTimestampMs,
+  normalizeInclusiveUsage,
+  parseFirstTimestampMs,
   recordsToCompactBuckets,
-  toNonNegInt
+  streamJsonl,
+  toNonNegInt,
+  walkFiles
 } from './index.ts'
 
 function isDshSessionFileName(name: string): boolean {
   const lower = name.toLowerCase()
   return lower.endsWith('.jsonl.zstd') || lower.endsWith('.jsonl')
-}
-
-function walkMatchingFiles(rootDir: string, predicate: (fileName: string) => boolean): string[] {
-  if (!fs.existsSync(rootDir)) return []
-  const out: string[] = []
-  const stack = [rootDir]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-      } else if (ent.isFile() && predicate(ent.name)) {
-        out.push(full)
-      }
-    }
-  }
-  return out
 }
 
 function discoverDshFiles(rootPath: string): {
@@ -78,13 +60,13 @@ function discoverDshFiles(rootPath: string): {
 
   if (hasStandardLayout) {
     return {
-      sessionFiles: walkMatchingFiles(sessionsDir, isDshSessionFileName),
-      projCacheFiles: walkMatchingFiles(projCacheDir, (n) => n.toLowerCase().endsWith('.json'))
+      sessionFiles: walkFiles(sessionsDir, isDshSessionFileName),
+      projCacheFiles: walkFiles(projCacheDir, (n) => n.toLowerCase().endsWith('.json'))
     }
   }
 
   // Support custom path pointing directly at a sessions folder or projcache folder
-  const sessionFiles = walkMatchingFiles(rootPath, isDshSessionFileName)
+  const sessionFiles = walkFiles(rootPath, isDshSessionFileName)
   const baseLower = path.basename(rootPath).toLowerCase()
   const parentLower = path.basename(path.dirname(rootPath)).toLowerCase()
   const isProjCacheDir =
@@ -93,7 +75,7 @@ function discoverDshFiles(rootPath: string): {
 
   const projCacheFiles =
     isProjCacheDir || sessionFiles.length === 0
-      ? walkMatchingFiles(rootPath, (n) => n.toLowerCase().endsWith('.json'))
+      ? walkFiles(rootPath, (n) => n.toLowerCase().endsWith('.json'))
       : []
 
   return { sessionFiles, projCacheFiles }
@@ -113,26 +95,14 @@ function extractDshUsageCounts(usage: Record<string, unknown>): TokenCounts | nu
 
   // 2. Generic camelCase (inputTokens / outputTokens / cacheReadTokens / cacheWriteTokens / reasoningTokens)
   if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) {
-    const rawInput = toNonNegInt(usage.inputTokens)
-    const outputTokens = toNonNegInt(usage.outputTokens)
-    const cacheReadTokens = toNonNegInt(usage.cacheReadTokens ?? usage.cachedInputTokens)
-    const cacheWriteTokens = toNonNegInt(usage.cacheWriteTokens ?? usage.cacheCreationTokens)
-    const reasoningTokens = toNonNegInt(usage.reasoningTokens)
-    const total = typeof usage.totalTokens === 'number' ? usage.totalTokens : undefined
-    const inputTokens =
-      total !== undefined &&
-      rawInput + outputTokens === total &&
-      cacheReadTokens > 0 &&
-      rawInput >= cacheReadTokens
-        ? rawInput - cacheReadTokens
-        : rawInput
-    return {
-      inputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      outputTokens,
-      reasoningTokens
-    }
+    return normalizeInclusiveUsage({
+      inputTokens: toNonNegInt(usage.inputTokens),
+      outputTokens: toNonNegInt(usage.outputTokens),
+      cacheReadTokens: toNonNegInt(usage.cacheReadTokens ?? usage.cachedInputTokens),
+      cacheWriteTokens: toNonNegInt(usage.cacheWriteTokens ?? usage.cacheCreationTokens),
+      reasoningTokens: toNonNegInt(usage.reasoningTokens),
+      totalTokens: toNonNegInt(usage.totalTokens)
+    })
   }
 
   // 3. OpenAI / DeepSeek API snake_case (prompt_tokens, completion_tokens, *_tokens_details)
@@ -148,27 +118,36 @@ function extractDshUsageCounts(usage: Record<string, unknown>): TokenCounts | nu
     const cacheWriteTokens = toNonNegInt(
       promptDetails?.cache_write_tokens ?? usage.cache_creation_input_tokens
     )
-    const inputTokens =
-      usage.prompt_cache_miss_tokens !== undefined
-        ? toNonNegInt(usage.prompt_cache_miss_tokens)
-        : Math.max(0, promptTokens - cacheReadTokens - cacheWriteTokens)
-
     const reasoningTokens = toNonNegInt(
       completionDetails?.reasoning_tokens ?? usage.reasoning_tokens
     )
-    const total = typeof usage.total_tokens === 'number' ? usage.total_tokens : undefined
-    const outputTokens =
-      total !== undefined && promptTokens + completionTokens + reasoningTokens === total
-        ? completionTokens
-        : Math.max(0, completionTokens - reasoningTokens)
+    const totalTokens = toNonNegInt(usage.total_tokens)
 
-    return {
-      inputTokens,
+    if (usage.prompt_cache_miss_tokens !== undefined) {
+      const inputTokens = toNonNegInt(usage.prompt_cache_miss_tokens)
+      const outputTokens =
+        totalTokens > 0 &&
+        Math.abs(promptTokens + completionTokens + reasoningTokens - totalTokens) <= 2
+          ? completionTokens
+          : Math.max(0, completionTokens - reasoningTokens)
+      return {
+        inputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        outputTokens,
+        reasoningTokens
+      }
+    }
+
+    return normalizeInclusiveUsage({
+      inputTokens: promptTokens,
+      outputTokens: completionTokens,
       cacheReadTokens,
       cacheWriteTokens,
-      outputTokens,
-      reasoningTokens
-    }
+      reasoningTokens,
+      totalTokens,
+      assumeInclusiveWhenTotalMissing: true
+    })
   }
 
   return null
@@ -183,22 +162,14 @@ function inferFallbackSessionIdFromFile(filePath: string): string {
   return base.replace(/\.jsonl(\.zstd)?$/i, '')
 }
 
-function readDshSessionText(filePath: string): string {
-  if (filePath.toLowerCase().endsWith('.zstd')) {
-    const compressed = fs.readFileSync(filePath)
-    return zlib.zstdDecompressSync(compressed).toString('utf8')
-  }
-  return fs.readFileSync(filePath, 'utf8')
-}
-
-export function parseDshSessionFile(options: {
+export async function parseDshSessionFile(options: {
   filePath: string
   origin: UsageOrigin
   machineId: string
   platform: string
   env: string
   fallbackTimestampMs: number
-}): { records: UsageRecord[]; sessionId: string; warnings: string[] } {
+}): Promise<{ records: UsageRecord[]; sessionId: string; warnings: string[] }> {
   const warnings: string[] = []
   const records: UsageRecord[] = []
   let sessionId = inferFallbackSessionIdFromFile(options.filePath)
@@ -207,108 +178,88 @@ export function parseDshSessionFile(options: {
   let currentModel = 'deepseek-unknown'
   let sessionFallbackTs = options.fallbackTimestampMs
   let turnOrdinal = 0
-  let malformedLines = 0
 
-  const content = readDshSessionText(options.filePath)
-  const lines = content.split(/\r?\n/)
+  const isZstd = options.filePath.toLowerCase().endsWith('.zstd')
+  const { malformedLines } = await streamJsonl(
+    options.filePath,
+    (obj) => {
+      const msg = asRecord(obj.message)
+      const payload = asRecord(obj.payload)
 
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let obj: Record<string, unknown> | null
-    try {
-      obj = asRecord(JSON.parse(trimmed))
-    } catch {
-      malformedLines++
-      continue
-    }
-    if (!obj) continue
+      if (obj.type === 'session') {
+        sessionId = nonEmptyString(obj.id) ?? nonEmptyString(obj.sessionId) ?? sessionId
+        workspacePath =
+          nonEmptyString(obj.cwd) ?? nonEmptyString(obj.workingDirectory) ?? workspacePath
+        const subagentObj = asRecord(obj.subagent)
+        parentSessionId =
+          nonEmptyString(obj.parentSessionId) ??
+          nonEmptyString(obj.parent_session_id) ??
+          nonEmptyString(subagentObj?.parentSessionId) ??
+          nonEmptyString(subagentObj?.parentId) ??
+          parentSessionId
+        const hdrModel =
+          nonEmptyString(obj.model) ??
+          nonEmptyString(asRecord(obj.modelSelection)?.model) ??
+          nonEmptyString(asRecord(asRecord(obj.modelSelection)?.pending)?.model)
+        if (hdrModel) currentModel = hdrModel
+        sessionFallbackTs = parseFirstTimestampMs(
+          [obj.createdAt, obj.timestamp],
+          sessionFallbackTs
+        )
+        return
+      }
 
-    const msg = asRecord(obj.message)
-    const payload = asRecord(obj.payload)
-
-    if (obj.type === 'session') {
-      sessionId = nonEmptyString(obj.id) ?? nonEmptyString(obj.sessionId) ?? sessionId
-      workspacePath =
-        nonEmptyString(obj.cwd) ?? nonEmptyString(obj.workingDirectory) ?? workspacePath
-      const subagentObj = asRecord(obj.subagent)
-      parentSessionId =
-        nonEmptyString(obj.parentSessionId) ??
-        nonEmptyString(obj.parent_session_id) ??
-        nonEmptyString(subagentObj?.parentSessionId) ??
-        nonEmptyString(subagentObj?.parentId) ??
-        parentSessionId
-      const hdrModel =
+      const lineModel =
+        nonEmptyString(obj.modelId) ??
         nonEmptyString(obj.model) ??
-        nonEmptyString(asRecord(obj.modelSelection)?.model) ??
-        nonEmptyString(asRecord(asRecord(obj.modelSelection)?.pending)?.model)
-      if (hdrModel) currentModel = hdrModel
-      sessionFallbackTs = parseTimestampMs(
-        obj.createdAt ?? obj.timestamp,
+        nonEmptyString(msg?.model) ??
+        nonEmptyString(payload?.model)
+      if (lineModel) {
+        currentModel = lineModel
+      }
+
+      const rawUsage =
+        asRecord(obj.usage) ??
+        asRecord(obj.tokenUsage) ??
+        asRecord(msg?.usage) ??
+        asRecord(msg?.tokenUsage) ??
+        asRecord(payload?.usage) ??
+        asRecord(payload?.tokenUsage)
+      if (!rawUsage) return
+
+      const counts = extractDshUsageCounts(rawUsage)
+      if (!counts || !hasAnyTokens(counts)) return
+
+      const turnId =
+        nonEmptyString(obj.id) ??
+        nonEmptyString(obj.messageId) ??
+        nonEmptyString(msg?.id) ??
+        nonEmptyString(payload?.id) ??
+        `t:${++turnOrdinal}`
+      const timestampMs = parseFirstTimestampMs(
+        [obj.timestamp, obj.createdAt, obj.time, msg?.timestamp, payload?.timestamp],
         sessionFallbackTs
       )
-      continue
-    }
 
-    const lineModel =
-      nonEmptyString(obj.modelId) ??
-      nonEmptyString(obj.model) ??
-      nonEmptyString(msg?.model) ??
-      nonEmptyString(payload?.model)
-    if (lineModel) {
-      currentModel = lineModel
-    }
-
-    const rawUsage =
-      asRecord(obj.usage) ??
-      asRecord(obj.tokenUsage) ??
-      asRecord(msg?.usage) ??
-      asRecord(msg?.tokenUsage) ??
-      asRecord(payload?.usage) ??
-      asRecord(payload?.tokenUsage)
-    if (!rawUsage) continue
-
-    const counts = extractDshUsageCounts(rawUsage)
-    if (!counts) continue
-    if (
-      counts.inputTokens +
-        counts.cacheReadTokens +
-        counts.cacheWriteTokens +
-        counts.outputTokens +
-        counts.reasoningTokens ===
-      0
-    ) {
-      continue
-    }
-
-    const turnId =
-      nonEmptyString(obj.id) ??
-      nonEmptyString(obj.messageId) ??
-      nonEmptyString(msg?.id) ??
-      nonEmptyString(payload?.id) ??
-      `t:${++turnOrdinal}`
-    const timestampMs = parseTimestampMs(
-      obj.timestamp ?? obj.createdAt ?? obj.time ?? msg?.timestamp ?? payload?.timestamp,
-      sessionFallbackTs
-    )
-
-    records.push({
-      provider: 'dsh',
-      origin: options.origin,
-      machineId: options.machineId,
-      platform: options.platform,
-      env: options.env,
-      sessionId,
-      ...(parentSessionId ? { parentSessionId } : {}),
-      workspacePath,
-      projectName: inferProjectNameFromPath(workspacePath),
-      model: lineModel ?? currentModel,
-      timestampMs,
-      ...counts,
-      granularity: 'turn',
-      dedupKey: `dsh:${sessionId}:${turnId}`
-    })
-  }
+      records.push({
+        provider: 'dsh',
+        origin: options.origin,
+        machineId: options.machineId,
+        platform: options.platform,
+        env: options.env,
+        sessionId,
+        ...(parentSessionId ? { parentSessionId } : {}),
+        workspacePath,
+        projectName: inferProjectNameFromPath(workspacePath),
+        model: lineModel ?? currentModel,
+        timestampMs,
+        ...counts,
+        granularity: 'turn',
+        dedupKey: `dsh:${sessionId}:${turnId}`
+      })
+    },
+    { zstd: isZstd }
+  )
 
   if (malformedLines > 0) {
     warnings.push(
@@ -353,16 +304,14 @@ export function parseDshProjCacheFile(options: {
   const totals = asRecord(tokenUsageVal?.totals)
   if (!totals) return { records: [], sessionId, warnings }
 
-  const inputTokens = toNonNegInt(totals.uncachedInputTokens)
-  const cacheReadTokens = toNonNegInt(totals.cacheReadTokens)
-  const cacheWriteTokens = toNonNegInt(totals.cacheWriteTokens)
-  const outputTokens = toNonNegInt(totals.outputTokens)
-  const reasoningTokens = toNonNegInt(totals.reasoningTokens)
-
-  if (
-    inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
-    0
-  ) {
+  const counts: TokenCounts = {
+    inputTokens: toNonNegInt(totals.uncachedInputTokens),
+    cacheReadTokens: toNonNegInt(totals.cacheReadTokens),
+    cacheWriteTokens: toNonNegInt(totals.cacheWriteTokens),
+    outputTokens: toNonNegInt(totals.outputTokens),
+    reasoningTokens: toNonNegInt(totals.reasoningTokens)
+  }
+  if (!hasAnyTokens(counts)) {
     return { records: [], sessionId, warnings }
   }
 
@@ -378,7 +327,7 @@ export function parseDshProjCacheFile(options: {
     nonEmptyString(subagentVal?.parentSessionId) ??
     nonEmptyString(subagentVal?.parentId) ??
     nonEmptyString(subagentVal?.parent_session_id)
-  const timestampMs = parseTimestampMs(identity?.createdAt, options.fallbackTimestampMs)
+  const timestampMs = parseFirstTimestampMs([identity?.createdAt], options.fallbackTimestampMs)
 
   return {
     records: [
@@ -394,11 +343,7 @@ export function parseDshProjCacheFile(options: {
         projectName: inferProjectNameFromPath(workspacePath),
         model,
         timestampMs,
-        inputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        outputTokens,
-        reasoningTokens,
+        ...counts,
         granularity: 'summary',
         dedupKey: `dsh:projcache:${sessionId}`
       }
@@ -473,7 +418,7 @@ export const dshAdapter: UsageAdapter = {
       }
     }
 
-    const canDecompressZstd = typeof zlib.zstdDecompressSync === 'function'
+    const canDecompressZstd = typeof zlib.createZstdDecompress === 'function'
     let warnedNoZstd = false
 
     // Pass 1: turn-level session JSONL / JSONL.ZSTD files
@@ -482,7 +427,7 @@ export const dshAdapter: UsageAdapter = {
       if (isZstd && !canDecompressZstd) {
         if (!warnedNoZstd) {
           warnings.push(
-            'Node zlib.zstdDecompressSync is unavailable in this runtime; falling back to DeepSeek Harness projcache summaries.'
+            'Node zlib.createZstdDecompress is unavailable in this runtime; falling back to DeepSeek Harness projcache summaries.'
           )
           warnedNoZstd = true
         }
@@ -496,7 +441,7 @@ export const dshAdapter: UsageAdapter = {
         continue
       }
 
-      const cacheKey = `dsh::session::${canon}`
+      const cacheKey = buildFileCacheKey('dsh', src.origin, src.env, `session::${canon}`)
       activeFileKeys.push(cacheKey)
       const cached = ctx.cache[cacheKey]
       if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
@@ -514,7 +459,7 @@ export const dshAdapter: UsageAdapter = {
       }
 
       try {
-        const parsed = parseDshSessionFile({
+        const parsed = await parseDshSessionFile({
           filePath,
           origin: src.origin,
           machineId: ctx.machineId,
@@ -544,6 +489,15 @@ export const dshAdapter: UsageAdapter = {
       }
     }
 
+    const coveredDigest =
+      coveredBySessionLog.size === 0
+        ? 'none'
+        : crypto
+            .createHash('sha1')
+            .update([...coveredBySessionLog].sort().join('\0'), 'utf8')
+            .digest('hex')
+            .slice(0, 12)
+
     // Pass 2: storages/session_projcache/sessions/*.json fallback (never double-counting covered sessions)
     for (const [canon, { filePath, src }] of projCacheCandidates.entries()) {
       let stat: fs.Stats
@@ -555,9 +509,9 @@ export const dshAdapter: UsageAdapter = {
 
       const fileSessionId = path.basename(filePath, '.json')
       const coveredByFilename = coveredBySessionLog.has(fileSessionId)
-      const auxFingerprint = coveredByFilename ? 'covered' : 'fallback'
+      const auxFingerprint = coveredByFilename ? 'covered' : `fallback:${coveredDigest}`
 
-      const cacheKey = `dsh::projcache::${canon}`
+      const cacheKey = buildFileCacheKey('dsh', src.origin, src.env, `projcache::${canon}`)
       activeFileKeys.push(cacheKey)
       const cached = ctx.cache[cacheKey]
       if (
@@ -587,7 +541,7 @@ export const dshAdapter: UsageAdapter = {
         updatedCacheEntries[cacheKey] = {
           mtimeMs: stat.mtimeMs,
           size: stat.size,
-          auxFingerprint: 'covered',
+          auxFingerprint,
           sessionCount: 0,
           buckets: [],
           warnings: []
@@ -607,7 +561,7 @@ export const dshAdapter: UsageAdapter = {
         updatedCacheEntries[cacheKey] = {
           mtimeMs: stat.mtimeMs,
           size: stat.size,
-          auxFingerprint: 'covered',
+          auxFingerprint,
           sessionCount: 0,
           buckets: [],
           warnings: []
@@ -623,7 +577,7 @@ export const dshAdapter: UsageAdapter = {
       updatedCacheEntries[cacheKey] = {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
-        auxFingerprint: 'fallback',
+        auxFingerprint,
         sessionCount: parsed.records.length > 0 ? 1 : 0,
         buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
         warnings: parsed.warnings

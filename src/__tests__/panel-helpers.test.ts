@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
   HEATMAP_LAYOUT,
@@ -169,8 +170,11 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
       assert.equal(second.savedToken, false)
       assert.deepEqual(rpcOrder, ['peer.updateServer'])
 
-      // Verify plugin version bump
-      assert.equal(PLUGIN_VERSION, '0.1.6')
+      // Verify PLUGIN_VERSION tracks orca-plugin.json as single source of truth
+      const manifest = JSON.parse(
+        fs.readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8')
+      ) as { version: string }
+      assert.equal(PLUGIN_VERSION, manifest.version)
     } finally {
       await worker.deactivate()
     }

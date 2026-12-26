@@ -51,19 +51,30 @@ export class SqliteBackendUnavailableError extends Error {
   }
 }
 
-function copySqliteTrioToTemp(dbPath: string): { tmpDir: string; copyPath: string } {
+function safeRemoveDir(dirPath: string): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true })
+  } catch {
+    // Ignore transient Windows Defender or handle-release EBUSY/EPERM on temp cleanup
+  }
+}
+
+function copySqliteSnapshotToTemp(dbPath: string): { tmpDir: string; copyPath: string } {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-sqlite-'))
   const base = path.basename(dbPath)
   const copyPath = path.join(tmpDir, base)
   try {
-    for (const suffix of ['', '-wal', '-shm']) {
-      const src = dbPath + suffix
-      if (fs.existsSync(src)) {
-        fs.copyFileSync(src, copyPath + suffix)
-      }
+    fs.copyFileSync(dbPath, copyPath)
+    // Copy -wal if present (tolerating TOCTOU ENOENT if the live app checkpoints/unlinks it).
+    // Intentionally omit -shm so SQLite recovers the isolated temp WAL cleanly without stale shared memory.
+    try {
+      fs.copyFileSync(`${dbPath}-wal`, `${copyPath}-wal`)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT') throw err
     }
   } catch (err) {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    safeRemoveDir(tmpDir)
     throw err
   }
   return { tmpDir, copyPath }
@@ -104,9 +115,11 @@ export async function withReadOnlySqlite<T>(
   let tmpDir: string | null = null
 
   const openFromTempCopy = (): void => {
-    const copied = copySqliteTrioToTemp(dbPath)
+    const copied = copySqliteSnapshotToTemp(dbPath)
     tmpDir = copied.tmpDir
-    db = new nodeSqlite.DatabaseSync(copied.copyPath, { open: true, readOnly: true })
+    // Open the disposable temp copy read-write so SQLite can rebuild -shm and recover WAL frames
+    // without touching or blocking the original database.
+    db = new nodeSqlite.DatabaseSync(copied.copyPath, { open: true, readOnly: false })
   }
 
   try {
@@ -142,7 +155,7 @@ export async function withReadOnlySqlite<T>(
       }
     }
     if (tmpDir) {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
+      safeRemoveDir(tmpDir)
     }
   }
 }

@@ -66,6 +66,10 @@ declare module 'orca' {
       input: undefined
       output: { ok: true; token: string; status: PeerServerStatus; peers: PeerStatus[] }
     }
+    'peer.copyToken': {
+      input: undefined
+      output: { ok: boolean; error?: string }
+    }
     'peer.saveRemotes': {
       input: { peers: RemotePeerConfig[] }
       output: { ok: true; peers: PeerStatus[] }

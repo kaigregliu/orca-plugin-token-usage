@@ -1,27 +1,23 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import readline from 'node:readline'
 import { PROVIDER_LABELS } from '../providers.ts'
-import type {
-  AggregatedBucket,
-  SourcePathHealth,
-  UsageOrigin,
-  UsageRecord
-} from '../types.ts'
+import type { UsageOrigin, UsageRecord } from '../types.ts'
 import {
   type AdapterScanContext,
   type AdapterScanResult,
-  type CachedFileEntry,
   type UsageAdapter,
   asRecord,
-  canonicalizeFilePath,
   fileStatFingerprint,
+  hasAnyTokens,
   inferProjectNameFromPath,
   nonEmptyString,
+  parseFirstTimestampMs,
   parseTimestampMs,
-  recordsToCompactBuckets,
-  toNonNegInt
+  scanSingleFileSources,
+  streamJsonl,
+  toNonNegInt,
+  walkFiles
 } from './index.ts'
 
 function md5Hex(input: string): string {
@@ -70,10 +66,26 @@ function resolveKimiWireLayout(filePath: string): KimiWireLayout {
   }
 }
 
-function loadKimiRootMetadata(sessionsDir: string): KimiRootMetadata {
+function resolveKimiRootDir(filePath: string, sourcePath: string): string {
+  const layout = resolveKimiWireLayout(filePath)
+  let dir = path.resolve(layout.sessionDir)
+  for (let level = 0; level <= 4; level++) {
+    if (
+      fs.existsSync(path.join(dir, 'kimi.json')) ||
+      fs.existsSync(path.join(dir, 'config.toml'))
+    ) {
+      return dir
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return path.dirname(sourcePath)
+}
+
+function loadKimiRootMetadata(kimiRoot: string): KimiRootMetadata {
   const workDirByHash = new Map<string, string>()
   let defaultModel = 'kimi-for-coding'
-  const kimiRoot = path.dirname(sessionsDir)
 
   const kimiJsonPath = path.join(kimiRoot, 'kimi.json')
   const configTomlPath = path.join(kimiRoot, 'config.toml')
@@ -112,37 +124,6 @@ function loadKimiRootMetadata(sessionsDir: string): KimiRootMetadata {
   }
 
   return { workDirByHash, defaultModel, fingerprint }
-}
-
-function walkKimiWireFiles(rootDir: string): string[] {
-  try {
-    if (fs.statSync(rootDir).isFile()) {
-      return path.basename(rootDir) === 'wire.jsonl' ? [rootDir] : []
-    }
-  } catch {
-    return []
-  }
-
-  const out: string[] = []
-  const stack = [rootDir]
-  while (stack.length > 0) {
-    const dir = stack.pop()!
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-      } else if (ent.isFile() && ent.name === 'wire.jsonl') {
-        out.push(full)
-      }
-    }
-  }
-  return out
 }
 
 function readKimiSessionState(statePath: string): KimiSessionState {
@@ -190,146 +171,110 @@ export async function parseKimiWireFile(options: {
   const sessionIdSet = new Set<string>()
   let v1FallbackOrdinal = 0
   let v2Ordinal = 0
-  let malformedLines = 0
 
-  const stream = fs.createReadStream(options.filePath, { encoding: 'utf8' })
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+  const { malformedLines } = await streamJsonl(options.filePath, (obj) => {
+    // Kimi Code v2: profile.bind provides fallback modelAlias for subsequent usage.record lines
+    if (obj.type === 'profile.bind') {
+      const alias = nonEmptyString(obj.model) ?? nonEmptyString(obj.modelAlias)
+      if (alias) boundModel = alias
+      return
+    }
 
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      let obj: Record<string, unknown> | null
-      try {
-        obj = asRecord(JSON.parse(trimmed))
-      } catch {
-        malformedLines++
-        continue
-      }
-      if (!obj) continue
+    // Kimi Code v2: usage.record (both usageScope "turn" and "session" are additive LLM calls)
+    if (obj.type === 'usage.record') {
+      const usage = asRecord(obj.usage)
+      if (!usage) return
 
-      // Kimi Code v2: profile.bind provides fallback modelAlias for subsequent usage.record lines
-      if (obj.type === 'profile.bind') {
-        const alias = nonEmptyString(obj.model) ?? nonEmptyString(obj.modelAlias)
-        if (alias) boundModel = alias
-        continue
-      }
-
-      // Kimi Code v2: usage.record (both usageScope "turn" and "session" are additive LLM calls)
-      if (obj.type === 'usage.record') {
-        const usage = asRecord(obj.usage)
-        if (!usage) continue
-
-        const inputTokens = toNonNegInt(usage.inputOther ?? usage.input_other)
-        const cacheReadTokens = toNonNegInt(usage.inputCacheRead ?? usage.input_cache_read)
-        const cacheWriteTokens = toNonNegInt(
+      const counts = {
+        inputTokens: toNonNegInt(usage.inputOther ?? usage.input_other),
+        cacheReadTokens: toNonNegInt(usage.inputCacheRead ?? usage.input_cache_read),
+        cacheWriteTokens: toNonNegInt(
           usage.inputCacheCreation ?? usage.input_cache_creation
-        )
-        const outputTokens = toNonNegInt(usage.output)
-        const reasoningTokens = toNonNegInt(usage.reasoning)
-
-        if (
-          inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
-          0
-        ) {
-          continue
-        }
-
-        const agentId = nonEmptyString(obj.agentId) ?? layout.agentIdFromDir
-        const isSubagent = Boolean(agentId && agentId !== 'main')
-        const recordSessionId = isSubagent ? `${baseSessionId}:${agentId}` : baseSessionId
-        const parentSessionId = isSubagent ? baseSessionId : undefined
-        const model = nonEmptyString(obj.model) ?? boundModel ?? currentModel
-        const timestampMs = parseTimestampMs(
-          obj.time ?? obj.timestamp,
-          options.fallbackTimestampMs
-        )
-
-        const explicitId = nonEmptyString(obj.message_id) ?? nonEmptyString(obj.id)
-        const dedupKey = `kimi:v2:${recordSessionId}:${explicitId ?? `u:${++v2Ordinal}`}`
-
-        sessionIdSet.add(recordSessionId)
-        dedupedByKey.set(dedupKey, {
-          provider: 'kimi',
-          origin: options.origin,
-          machineId: options.machineId,
-          platform: options.platform,
-          env: options.env,
-          sessionId: recordSessionId,
-          ...(parentSessionId ? { parentSessionId } : {}),
-          workspacePath,
-          projectName: inferProjectNameFromPath(workspacePath),
-          model,
-          timestampMs,
-          inputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          outputTokens,
-          reasoningTokens,
-          granularity: 'turn',
-          dedupKey
-        })
-        continue
+        ),
+        outputTokens: toNonNegInt(usage.output),
+        reasoningTokens: toNonNegInt(usage.reasoning)
       }
+      if (!hasAnyTokens(counts)) return
 
-      // Legacy Kimi CLI v1: StatusUpdate inside message.payload
-      const msg = asRecord(obj.message)
-      if (!msg) continue
+      const agentId = nonEmptyString(obj.agentId) ?? layout.agentIdFromDir
+      const isSubagent = Boolean(agentId && agentId !== 'main')
+      const recordSessionId = isSubagent ? `${baseSessionId}:${agentId}` : baseSessionId
+      const parentSessionId = isSubagent ? baseSessionId : undefined
+      const model = nonEmptyString(obj.model) ?? boundModel ?? currentModel
+      const timestampMs = parseFirstTimestampMs(
+        [obj.time, obj.timestamp],
+        options.fallbackTimestampMs
+      )
 
-      const payload = asRecord(msg.payload)
-      if (!payload) continue
+      const explicitId = nonEmptyString(obj.message_id) ?? nonEmptyString(obj.id)
+      const dedupKey = `kimi:v2:${recordSessionId}:${explicitId ?? `u:${++v2Ordinal}`}`
 
-      const payloadModel = nonEmptyString(payload.model)
-      if (payloadModel) {
-        currentModel = payloadModel
-      }
-
-      if (msg.type !== 'StatusUpdate') continue
-      const usage = asRecord(payload.token_usage)
-      if (!usage) continue
-
-      const inputTokens = toNonNegInt(usage.input_other)
-      const cacheReadTokens = toNonNegInt(usage.input_cache_read)
-      const cacheWriteTokens = toNonNegInt(usage.input_cache_creation)
-      const outputTokens = toNonNegInt(usage.output)
-      const reasoningTokens = toNonNegInt(usage.reasoning)
-
-      if (
-        inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens + reasoningTokens ===
-        0
-      ) {
-        continue
-      }
-
-      const messageId = nonEmptyString(payload.message_id) ?? `ord-${++v1FallbackOrdinal}`
-      const dedupKey = `kimi:${baseSessionId}:${messageId}`
-      const timestampMs = parseTimestampMs(obj.timestamp, options.fallbackTimestampMs)
-
-      sessionIdSet.add(baseSessionId)
+      sessionIdSet.add(recordSessionId)
       dedupedByKey.set(dedupKey, {
         provider: 'kimi',
         origin: options.origin,
         machineId: options.machineId,
         platform: options.platform,
         env: options.env,
-        sessionId: baseSessionId,
+        sessionId: recordSessionId,
+        ...(parentSessionId ? { parentSessionId } : {}),
         workspacePath,
         projectName: inferProjectNameFromPath(workspacePath),
-        model: currentModel,
+        model,
         timestampMs,
-        inputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        outputTokens,
-        reasoningTokens,
+        ...counts,
         granularity: 'turn',
         dedupKey
       })
+      return
     }
-  } finally {
-    rl.close()
-    stream.destroy()
-  }
+
+    // Legacy Kimi CLI v1: StatusUpdate inside message.payload
+    const msg = asRecord(obj.message)
+    if (!msg) return
+
+    const payload = asRecord(msg.payload)
+    if (!payload) return
+
+    const payloadModel = nonEmptyString(payload.model)
+    if (payloadModel) {
+      currentModel = payloadModel
+    }
+
+    if (msg.type !== 'StatusUpdate') return
+    const usage = asRecord(payload.token_usage)
+    if (!usage) return
+
+    const counts = {
+      inputTokens: toNonNegInt(usage.input_other),
+      cacheReadTokens: toNonNegInt(usage.input_cache_read),
+      cacheWriteTokens: toNonNegInt(usage.input_cache_creation),
+      outputTokens: toNonNegInt(usage.output),
+      reasoningTokens: toNonNegInt(usage.reasoning)
+    }
+    if (!hasAnyTokens(counts)) return
+
+    const messageId = nonEmptyString(payload.message_id) ?? `ord-${++v1FallbackOrdinal}`
+    const dedupKey = `kimi:${baseSessionId}:${messageId}`
+    const timestampMs = parseTimestampMs(obj.timestamp, options.fallbackTimestampMs)
+
+    sessionIdSet.add(baseSessionId)
+    dedupedByKey.set(dedupKey, {
+      provider: 'kimi',
+      origin: options.origin,
+      machineId: options.machineId,
+      platform: options.platform,
+      env: options.env,
+      sessionId: baseSessionId,
+      workspacePath,
+      projectName: inferProjectNameFromPath(workspacePath),
+      model: currentModel,
+      timestampMs,
+      ...counts,
+      granularity: 'turn',
+      dedupKey
+    })
+  })
 
   if (malformedLines > 0) {
     warnings.push(
@@ -350,90 +295,29 @@ export const kimiAdapter: UsageAdapter = {
   label: PROVIDER_LABELS.kimi,
 
   async scan(ctx: AdapterScanContext): Promise<AdapterScanResult> {
-    const allRecords: UsageRecord[] = []
-    const cachedBuckets: AggregatedBucket[] = []
-    const updatedCacheEntries: Record<string, CachedFileEntry> = {}
-    const activeFileKeys: string[] = []
-    const pathHealth: SourcePathHealth[] = []
-    const warnings: string[] = []
-    const seenSessionIds = new Set<string>()
-    const platform = ctx.platform as NodeJS.Platform
-
-    const candidatesByCanon = new Map<
-      string,
-      { filePath: string; src: (typeof ctx.sources)[number]; rootMeta: KimiRootMetadata }
-    >()
-
-    for (const src of ctx.sources) {
-      if (!src.exists) {
-        pathHealth.push({
-          id: src.id,
-          path: src.path,
-          label: src.label,
-          env: src.env,
-          origin: src.origin,
-          exists: false,
-          custom: src.custom,
-          fileCount: 0
-        })
-        continue
+    const rootMetaCache = new Map<string, KimiRootMetadata>()
+    const getRootMeta = (filePath: string, sourcePath: string): KimiRootMetadata => {
+      const rootDir = resolveKimiRootDir(filePath, sourcePath)
+      let meta = rootMetaCache.get(rootDir)
+      if (!meta) {
+        meta = loadKimiRootMetadata(rootDir)
+        rootMetaCache.set(rootDir, meta)
       }
-
-      const rootMeta = loadKimiRootMetadata(src.path)
-      const files = walkKimiWireFiles(src.path)
-      pathHealth.push({
-        id: src.id,
-        path: src.path,
-        label: src.label,
-        env: src.env,
-        origin: src.origin,
-        exists: true,
-        custom: src.custom,
-        fileCount: files.length
-      })
-
-      for (const filePath of files) {
-        const canon = canonicalizeFilePath(filePath, platform)
-        if (!candidatesByCanon.has(canon)) {
-          candidatesByCanon.set(canon, { filePath, src, rootMeta })
-        }
-      }
+      return meta
     }
 
-    const fileCount = candidatesByCanon.size
-
-    for (const [canon, { filePath, src, rootMeta }] of candidatesByCanon.entries()) {
-      let stat: fs.Stats
-      try {
-        stat = fs.statSync(filePath)
-      } catch {
-        continue
-      }
-
-      const layout = resolveKimiWireLayout(filePath)
-      const stateFp = fileStatFingerprint(layout.statePath)
-      const auxFingerprint = `${rootMeta.fingerprint}|${stateFp}`
-
-      const cacheKey = `kimi::${canon}`
-      activeFileKeys.push(cacheKey)
-      const cached = ctx.cache[cacheKey]
-      if (
-        cached &&
-        cached.mtimeMs === stat.mtimeMs &&
-        cached.size === stat.size &&
-        (cached.auxFingerprint ?? '') === auxFingerprint
-      ) {
-        cachedBuckets.push(...cached.buckets)
-        for (const b of cached.buckets) {
-          for (const sid of b.sessionIds) seenSessionIds.add(sid)
-        }
-        for (const w of cached.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        continue
-      }
-
-      try {
+    return scanSingleFileSources({
+      provider: 'kimi',
+      ctx,
+      discoverFiles: (src) => walkFiles(src.path, (name) => name === 'wire.jsonl'),
+      getAuxFingerprint: (src, filePath) => {
+        const rootMeta = getRootMeta(filePath, src.path)
+        const layout = resolveKimiWireLayout(filePath)
+        const stateFp = fileStatFingerprint(layout.statePath)
+        return `${rootMeta.fingerprint}|${stateFp}`
+      },
+      parseFile: async ({ src, filePath, stat }) => {
+        const rootMeta = getRootMeta(filePath, src.path)
         const parsed = await parseKimiWireFile({
           filePath,
           origin: src.origin,
@@ -444,36 +328,12 @@ export const kimiAdapter: UsageAdapter = {
           defaultModel: rootMeta.defaultModel,
           fallbackTimestampMs: stat.mtimeMs
         })
-        allRecords.push(...parsed.records)
-        for (const sid of parsed.sessionIds) seenSessionIds.add(sid)
-        for (const w of parsed.warnings) {
-          if (!warnings.includes(w)) warnings.push(w)
-        }
-        updatedCacheEntries[cacheKey] = {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          auxFingerprint,
-          sessionCount: parsed.sessionIds.length,
-          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
+        return {
+          records: parsed.records,
+          sessionIds: parsed.sessionIds,
           warnings: parsed.warnings
         }
-      } catch (err) {
-        warnings.push(
-          `Kimi wire.jsonl parse failed (${path.basename(path.dirname(filePath))}): ${err instanceof Error ? err.message : String(err)}`
-        )
       }
-    }
-
-    return {
-      provider: 'kimi',
-      records: allRecords,
-      cachedBuckets,
-      updatedCacheEntries,
-      activeFileKeys,
-      pathHealth,
-      fileCount,
-      sessionCount: seenSessionIds.size,
-      warnings
-    }
+    })
   }
 }

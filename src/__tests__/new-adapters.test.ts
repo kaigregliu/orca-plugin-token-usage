@@ -944,7 +944,6 @@ describe('New harness adapters (Grok, OpenCode, MiMo, ZCode, Hermes, MiniMax, Ge
     const fallback = buildOrcaFallbackBuckets({
       enrichment,
       coveredSessionIds: new Set(),
-      enabledLocalProviders: new Set(),
       machineId: 'm1',
       platform: 'linux'
     })
