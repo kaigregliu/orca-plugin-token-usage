@@ -691,7 +691,7 @@ describe('Token Usage Orca Worker integration', () => {
       secrets: {
         peerAuthToken: 'shutdown-budget-token'
       },
-      responses: {
+      results: {
         'secrets.protection': { status: 'os-keyring' },
         'statusBar.update': { ok: true },
         'project.list': { projects: [], truncated: false },

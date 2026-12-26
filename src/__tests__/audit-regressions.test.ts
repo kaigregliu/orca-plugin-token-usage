@@ -1,4 +1,6 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -19,7 +21,9 @@ import {
   parseFirstTimestampMs,
   walkFiles
 } from '../adapters/index.ts'
+import { kimiAdapter } from '../adapters/kimi.ts'
 import { minimaxAdapter } from '../adapters/minimax.ts'
+import { opencodeAdapter } from '../adapters/opencode-sqlite.ts'
 import { enrichBucketsWithOrca } from '../adapters/orca-fallback.ts'
 import { decomposeZCodeTokens } from '../adapters/zcode.ts'
 import { runLocalScan } from '../aggregator.ts'
@@ -28,6 +32,7 @@ import { discoverLocalPaths } from '../paths.ts'
 import {
   isValidHttpBaseUrl,
   parseOrcaEnvironmentsJson,
+  pullRemotePeers,
   resolveOrcaCliCandidates
 } from '../peer-client.ts'
 import { PeerHttpServer } from '../peer-server.ts'
@@ -195,14 +200,16 @@ describe('Core audit regression pins', () => {
       name: 'ws-a',
       projectName: 'ExactProject',
       path: '/repos/shared',
-      branch: 'feat/exact'
+      branch: 'feat/exact',
+      hostId: 'local'
     }
     const wsB = {
       id: 'ws-b',
       name: 'ws-b',
       projectName: 'OtherProject',
       path: '/repos/shared',
-      branch: 'main'
+      branch: 'main',
+      hostId: 'local'
     }
     const enriched = enrichBucketsWithOrca(
       [
@@ -245,6 +252,7 @@ describe('Core audit regression pins', () => {
               branch: null,
               createdAt: 1000,
               updatedAt: 1000,
+              messageCount: 2,
               totalTokens: 150,
               running: false
             }
@@ -867,6 +875,322 @@ describe('Core audit regression pins', () => {
       fs.writeFileSync(f, '{}\n')
       const matched = walkFiles(f, (name) => name.endsWith('.jsonl'))
       assert.deepEqual(matched, [f])
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('pullRemotePeers aborts immediately on external AbortSignal without waiting for timeout', async () => {
+    const hangingServer = http.createServer((_req, _res) => {
+      // Intentionally never respond to simulate a slow/unreachable peer during shutdown
+    })
+    await new Promise<void>((resolve) => hangingServer.listen(0, '127.0.0.1', resolve))
+    const addr = hangingServer.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+
+    try {
+      const ac = new AbortController()
+      const startMs = Date.now()
+      const pullPromise = pullRemotePeers({
+        peers: [
+          { id: 'slow-peer', name: 'Slow', baseUrl: `http://127.0.0.1:${port}`, enabled: true }
+        ],
+        token: 'tok-abort',
+        storage: {
+          getCached: async () => null,
+          setCached: async () => {}
+        },
+        timeoutMs: 10_000,
+        signal: ac.signal
+      })
+
+      setTimeout(() => ac.abort(), 60)
+      const res = await pullPromise
+      const elapsedMs = Date.now() - startMs
+      assert.ok(elapsedMs < 1500, `Expected immediate abort (<1500ms), got ${elapsedMs}ms`)
+      assert.equal(res.statuses[0]!.error, 'Request aborted')
+    } finally {
+      await new Promise<void>((resolve) => {
+        hangingServer.close(() => resolve())
+        if (typeof hangingServer.closeAllConnections === 'function') {
+          hangingServer.closeAllConnections()
+        }
+      })
+    }
+  })
+
+  test('PeerHttpServer retries transient EADDRINUSE and recovers once port is released', async () => {
+    const blocker = http.createServer((_req, res) => {
+      res.end('busy')
+    })
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
+    const addr = blocker.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+
+    const peerServer = new PeerHttpServer({
+      getMeta: () => ({
+        machineId: 'm-retry',
+        alias: 'Retry Box',
+        platform: process.platform,
+        version: '0.1.7',
+        providers: [],
+        lastScanAt: 0
+      }),
+      getUsage: () => ({
+        machineId: 'm-retry',
+        alias: 'Retry Box',
+        platform: process.platform,
+        version: '0.1.7',
+        generatedAt: Date.now(),
+        lastScanAt: 0,
+        range: { from: 0, to: Date.now() },
+        buckets: [],
+        totals: {
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 0,
+          turns: 0,
+          sessions: 0
+        },
+        byProvider: {},
+        byModel: {},
+        byOrigin: {},
+        byProject: {}
+      })
+    })
+
+    try {
+      // Release the port 80ms after PeerHttpServer starts binding
+      setTimeout(() => {
+        blocker.close()
+        if (typeof blocker.closeAllConnections === 'function') {
+          blocker.closeAllConnections()
+        }
+      }, 80)
+
+      const st = await peerServer.reconfigure({
+        enabled: true,
+        host: '127.0.0.1',
+        port,
+        token: 'tok-retry'
+      })
+      assert.equal(st.running, true)
+      assert.equal(st.state, 'listening')
+      assert.equal(st.port, port)
+    } finally {
+      await peerServer.stop()
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
+  })
+
+  test('two-level cache fingerprinting avoids invalidating historical files in Cline, Kimi, and OpenCode', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-two-level-'))
+    try {
+      // 1. Cline: editing taskHistory.json for task-2 does NOT invalidate historical task-1
+      const clineRoot = path.join(tmpDir, 'cline')
+      const stateDir = path.join(clineRoot, 'state')
+      const task1Dir = path.join(clineRoot, 'tasks', 'task-1')
+      const task2Dir = path.join(clineRoot, 'tasks', 'task-2')
+      fs.mkdirSync(stateDir, { recursive: true })
+      fs.mkdirSync(task1Dir, { recursive: true })
+      fs.mkdirSync(task2Dir, { recursive: true })
+
+      fs.writeFileSync(
+        path.join(stateDir, 'taskHistory.json'),
+        JSON.stringify([
+          { id: 'task-1', workspace: '/repo/one', model: 'claude-sonnet-4', ts: 1798120000000 },
+          { id: 'task-2', workspace: '/repo/two', model: 'claude-sonnet-4', ts: 1798120001000 }
+        ])
+      )
+      fs.writeFileSync(
+        path.join(task1Dir, 'ui_messages.json'),
+        JSON.stringify([{ ts: 1798120000100, say: 'api_req_started', text: JSON.stringify({ tokensIn: 100, tokensOut: 20 }) }])
+      )
+      fs.writeFileSync(
+        path.join(task2Dir, 'ui_messages.json'),
+        JSON.stringify([{ ts: 1798120001100, say: 'api_req_started', text: JSON.stringify({ tokensIn: 200, tokensOut: 40 }) }])
+      )
+
+      const clineSrc = {
+        id: 'cline-1',
+        provider: 'cline' as const,
+        path: clineRoot,
+        label: 'Cline',
+        origin: 'external' as const,
+        env: 'native',
+        custom: false,
+        exists: true
+      }
+      const clineCold = await clineAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [clineSrc],
+        cache: {}
+      })
+      assert.equal(clineCold.records.length, 2)
+
+      // Mutate taskHistory.json for task-2 only (adding a new task-3 & updating task-2 workspace)
+      fs.writeFileSync(
+        path.join(stateDir, 'taskHistory.json'),
+        JSON.stringify([
+          { id: 'task-1', workspace: '/repo/one', model: 'claude-sonnet-4', ts: 1798120000000 },
+          { id: 'task-2', workspace: '/repo/two-renamed', model: 'claude-sonnet-4', ts: 1798120001000 },
+          { id: 'task-3', workspace: '/repo/three', model: 'gpt-5', ts: 1798120002000 }
+        ])
+      )
+      const clineWarm = await clineAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [clineSrc],
+        cache: clineCold.updatedCacheEntries
+      })
+      // Only task-2 invalidated; historical task-1 stayed cached without re-parsing!
+      assert.equal(clineWarm.records.length, 1)
+      assert.equal(clineWarm.records[0]!.sessionId, 'task-2')
+      assert.equal(clineWarm.records[0]!.projectName, 'two-renamed')
+
+      // 2. Kimi: adding a new project to kimi.json does NOT invalidate historical Kimi session
+      const kimiRoot = path.join(tmpDir, 'kimi')
+      const proj1Path = '/repos/alpha'
+      const proj1Hash = crypto.createHash('md5').update(proj1Path, 'utf8').digest('hex')
+      const kimiSessDir = path.join(kimiRoot, 'sessions', proj1Hash, 'sess-alpha')
+      fs.mkdirSync(kimiSessDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(kimiRoot, 'kimi.json'),
+        JSON.stringify({ work_dirs: [{ path: proj1Path }] })
+      )
+      fs.writeFileSync(
+        path.join(kimiSessDir, 'wire.jsonl'),
+        JSON.stringify({
+          type: 'usage.record',
+          id: 'u1',
+          time: 1798120000000,
+          model: 'kimi-k3',
+          usage: { inputOther: 300, output: 60 }
+        }) + '\n'
+      )
+
+      const kimiSrc = {
+        id: 'kimi-1',
+        provider: 'kimi' as const,
+        path: path.join(kimiRoot, 'sessions'),
+        label: 'Kimi',
+        origin: 'external' as const,
+        env: 'native',
+        custom: false,
+        exists: true
+      }
+      const kimiCold = await kimiAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [kimiSrc],
+        cache: {}
+      })
+      assert.equal(kimiCold.records.length, 1)
+
+      // Append an unrelated second project to kimi.json
+      fs.writeFileSync(
+        path.join(kimiRoot, 'kimi.json'),
+        JSON.stringify({ work_dirs: [{ path: proj1Path }, { path: '/repos/beta' }] })
+      )
+      const kimiWarm = await kimiAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [kimiSrc],
+        cache: kimiCold.updatedCacheEntries
+      })
+      assert.equal(kimiWarm.records.length, 0)
+      assert.equal(Object.keys(kimiWarm.updatedCacheEntries).length, 0)
+
+      // 3. OpenCode: inserting a new row into opencode.db does NOT re-parse unchanged legacy JSON,
+      //    while migrating that legacy msgId into opencode.db DOES invalidate & suppress it.
+      const ocRoot = path.join(tmpDir, 'opencode')
+      const msgDir = path.join(ocRoot, 'storage', 'message', 'ses-leg')
+      fs.mkdirSync(msgDir, { recursive: true })
+      const dbPath = path.join(ocRoot, 'opencode.db')
+      const { DatabaseSync } = await import('node:sqlite')
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+      `)
+      db.exec(`INSERT INTO session (id, directory) VALUES ('ses-db', '/repo/db');`)
+      db.exec(
+        `INSERT INTO message (id, session_id, time_created, data) VALUES ('msg-db-1', 'ses-db', 1798120000000, '${JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4', tokens: { input: 500, output: 100 } })}');`
+      )
+      db.close()
+
+      fs.writeFileSync(
+        path.join(msgDir, 'msg-leg-1.json'),
+        JSON.stringify({
+          id: 'msg-leg-1',
+          sessionID: 'ses-leg',
+          role: 'assistant',
+          modelID: 'claude-sonnet-4',
+          time: { created: 1798120000000 },
+          tokens: { input: 250, output: 50 }
+        })
+      )
+
+      const ocSrc = {
+        id: 'oc-1',
+        provider: 'opencode' as const,
+        path: ocRoot,
+        label: 'OpenCode',
+        origin: 'external' as const,
+        env: 'native',
+        custom: false,
+        exists: true
+      }
+      const ocCold = await opencodeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [ocSrc],
+        cache: {}
+      })
+      assert.equal(ocCold.records.length, 2) // 1 DB + 1 legacy
+
+      // Add a new unrelated message to opencode.db
+      const db2 = new DatabaseSync(dbPath)
+      db2.exec(
+        `INSERT INTO message (id, session_id, time_created, data) VALUES ('msg-db-2', 'ses-db', 1798120005000, '${JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4', tokens: { input: 600, output: 120 } })}');`
+      )
+      db2.close()
+
+      const ocWarmUnrelated = await opencodeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [ocSrc],
+        cache: ocCold.updatedCacheEntries
+      })
+      // DB re-parsed (2 DB msgs), legacy msg-leg-1 stayed a cache hit (0 legacy records re-parsed!)
+      assert.equal(ocWarmUnrelated.records.length, 2)
+      assert.ok(ocWarmUnrelated.records.every((r) => r.sessionId === 'ses-db'))
+      assert.ok(ocWarmUnrelated.cachedBuckets.some((b) => b.sessionIds.includes('ses-leg')))
+
+      // Now migrate msg-leg-1 into opencode.db -> legacy JSON MUST invalidate and emit 0 duplicate buckets
+      const db3 = new DatabaseSync(dbPath)
+      db3.exec(
+        `INSERT INTO message (id, session_id, time_created, data) VALUES ('msg-leg-1', 'ses-leg', 1798120000000, '${JSON.stringify({ role: 'assistant', modelID: 'claude-sonnet-4', tokens: { input: 250, output: 50 } })}');`
+      )
+      db3.close()
+
+      const mergedCache = { ...ocCold.updatedCacheEntries, ...ocWarmUnrelated.updatedCacheEntries }
+      const ocAfterMigrate = await opencodeAdapter.scan({
+        machineId: 'm1',
+        platform: process.platform,
+        sources: [ocSrc],
+        cache: mergedCache
+      })
+      // msg-leg-1 is now in DB only; legacy cachedBuckets must NOT still carry ses-leg
+      assert.equal(ocAfterMigrate.cachedBuckets.some((b) => b.sessionIds.includes('ses-leg')), false)
+      assert.equal(
+        ocAfterMigrate.records.filter((r) => r.dedupKey.includes('msg-leg-1')).length,
+        1
+      )
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
