@@ -65,6 +65,7 @@ const MAX_CACHE_CHUNK_BYTES = 120_000
 
 interface WorkerRuntime {
   orca: OrcaWorkerApi
+  abortController: AbortController
   disposables: Disposable[]
   peerServer: PeerHttpServer
   refreshTimer: ReturnType<typeof setInterval> | null
@@ -711,7 +712,8 @@ async function pullAndMergeRemotePeers(
     peers: peersToPull,
     token,
     storage: createPeerStorageAdapter(rt.orca),
-    timeoutMs: DEFAULT_PEER_PULL_TIMEOUT_MS
+    timeoutMs: DEFAULT_PEER_PULL_TIMEOUT_MS,
+    signal: rt.abortController.signal
   })
 
   if (rt.disposed) return
@@ -923,6 +925,9 @@ function scheduleDebouncedRefresh(rt: WorkerRuntime, delayMs = 1500): void {
     rt.debounceTimer = null
     void performRefresh(rt, false)
   }, delayMs)
+  if (typeof rt.debounceTimer.unref === 'function') {
+    rt.debounceTimer.unref()
+  }
 }
 
 function resetPeriodicTimer(rt: WorkerRuntime): void {
@@ -1124,7 +1129,8 @@ function registerHandlers(rt: WorkerRuntime): void {
       const res = await testPeerConnection({
         baseUrl,
         token,
-        timeoutMs: DEFAULT_PEER_TEST_TIMEOUT_MS
+        timeoutMs: DEFAULT_PEER_TEST_TIMEOUT_MS,
+        signal: rt.abortController.signal
       })
       if (res.ok) {
         const matched = findMatchingConfiguredPeers(
@@ -1244,6 +1250,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const rt: WorkerRuntime = {
     orca,
+    abortController: new AbortController(),
     disposables: [],
     peerServer: null as unknown as PeerHttpServer,
     refreshTimer: null,
@@ -1312,6 +1319,7 @@ export async function deactivate(): Promise<void> {
 
   rt.disposed = true
   rt.pendingRefresh = null
+  rt.abortController.abort()
   if (rt.refreshTimer) {
     clearInterval(rt.refreshTimer)
     rt.refreshTimer = null

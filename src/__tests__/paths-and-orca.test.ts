@@ -339,7 +339,8 @@ describe('Cross-platform path discovery & Orca enrichment/fallback', () => {
         host: '127.0.0.1',
         port: 17831,
         hasToken: false,
-        state: 'stopped'
+        state: 'stopped',
+        suggestedHosts: []
       },
       peers: [],
       pricing: cloneDefaultPricing(),

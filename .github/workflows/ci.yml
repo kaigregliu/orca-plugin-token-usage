@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  typecheck-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check panel JavaScript syntax
+        run: |
+          node --check panel/panel-helpers.js
+          node --check panel/app.js
+
+      - name: Validate manifest and version sync
+        run: |
+          node --experimental-strip-types -e "
+            import fs from 'node:fs';
+            import assert from 'node:assert/strict';
+            import { PLUGIN_VERSION } from './src/aggregator.ts';
+            const manifest = JSON.parse(fs.readFileSync('./orca-plugin.json', 'utf8'));
+            assert.equal(typeof manifest.version, 'string');
+            assert.equal(PLUGIN_VERSION, manifest.version);
+            console.log('Manifest version ok:', manifest.version);
+          "
+
+      - name: TypeScript typecheck (strict)
+        run: |
+          npm install --no-save typescript @types/node
+          npx tsc -p .github/tsconfig.ci.json --noEmit

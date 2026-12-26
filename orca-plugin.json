@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "token-usage",
   "name": "Token Usage",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Track AI coding agent token usage and estimated cost across Antigravity, Codex, Kimi CLI / Code, Claude Code, Grok Build (Cursor), OpenCode, GLM / ZCode, Hermes Agent, MiniMax Code, MiMo Code, Gemini CLI, DeepSeek Harness, Cline, Roo Code, Kilo Code, Pi / OMP, WSL, and peer Orca machines.",
   "author": {
     "name": "kaigregliu",

@@ -169,6 +169,7 @@ export class PeerHttpServer {
   private boundPort: number = 17831
   private lifecycleChain: Promise<void> = Promise.resolve()
   private lifecycleGen = 0
+  private cancelPendingRetry: (() => void) | null = null
   private readonly provider: PeerServerDataProvider
   private readonly log: (msg: string) => void
 
@@ -179,12 +180,36 @@ export class PeerHttpServer {
 
   private enqueueLifecycle<T>(op: (gen: number) => Promise<T>): Promise<T> {
     const gen = ++this.lifecycleGen
+    if (this.cancelPendingRetry) {
+      const cancel = this.cancelPendingRetry
+      this.cancelPendingRetry = null
+      cancel()
+    }
     const run = this.lifecycleChain.then(() => op(gen))
     this.lifecycleChain = run.then(
       () => undefined,
       () => undefined
     )
     return run
+  }
+
+  private waitForRetry(delayMs: number, gen: number): Promise<boolean> {
+    if (gen !== this.lifecycleGen) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const finish = (proceed: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (this.cancelPendingRetry === cancel) {
+          this.cancelPendingRetry = null
+        }
+        resolve(proceed && gen === this.lifecycleGen)
+      }
+      const cancel = () => finish(false)
+      this.cancelPendingRetry = cancel
+      const timer = setTimeout(() => finish(true), delayMs)
+    })
   }
 
   getStatus(): PeerServerStatus {
@@ -251,6 +276,28 @@ export class PeerHttpServer {
   }
 
   private async start(host: string, port: number, gen: number): Promise<void> {
+    const retryDelaysMs = port > 0 ? [150, 300, 500] : []
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      if (gen !== this.lifecycleGen) return
+      const result = await this.tryListenOnce(host, port, gen)
+      if (result === 'listening' || result === 'superseded') return
+      if (result === 'addrinuse' && attempt < retryDelaysMs.length) {
+        const proceed = await this.waitForRetry(retryDelaysMs[attempt]!, gen)
+        if (!proceed) return
+        continue
+      }
+      if (result === 'addrinuse' && this.lastError) {
+        this.log(`[peer-server] Server error on ${host}:${port}: ${this.lastError}`)
+      }
+      return
+    }
+  }
+
+  private async tryListenOnce(
+    host: string,
+    port: number,
+    gen: number
+  ): Promise<'listening' | 'addrinuse' | 'error' | 'superseded'> {
     this.lastError = undefined
     const srv = http.createServer((req, res) => {
       this.handleRequest(req, res)
@@ -262,24 +309,28 @@ export class PeerHttpServer {
     srv.keepAliveTimeout = 5_000
     srv.maxConnections = 64
 
-    await new Promise<void>((resolve) => {
+    return new Promise<'listening' | 'addrinuse' | 'error' | 'superseded'>((resolve) => {
       let settled = false
-      const onError = (err: Error) => {
+      const onError = (err: NodeJS.ErrnoException) => {
         if (gen !== this.lifecycleGen) {
           if (!settled) {
             settled = true
-            resolve()
+            resolve('superseded')
           }
           return
         }
+        const isAddrInUse = !settled && err.code === 'EADDRINUSE'
         this.lastError = err.message
-        this.log(`[peer-server] Server error on ${host}:${port}: ${err.message}`)
         if (!settled) {
           settled = true
           this.server = null
           this.state = 'error'
-          resolve()
+          if (!isAddrInUse) {
+            this.log(`[peer-server] Server error on ${host}:${port}: ${err.message}`)
+          }
+          resolve(isAddrInUse ? 'addrinuse' : 'error')
         } else if (this.server === srv) {
+          this.log(`[peer-server] Server error on ${host}:${port}: ${err.message}`)
           this.state = 'error'
         }
       }
@@ -296,7 +347,7 @@ export class PeerHttpServer {
             if (closeDone) return
             closeDone = true
             clearTimeout(closeTimer)
-            resolve()
+            resolve('superseded')
           }
           const closeTimer = setTimeout(finishClose, 1500)
           if (typeof closeTimer.unref === 'function') {
@@ -320,7 +371,7 @@ export class PeerHttpServer {
             : port
         this.state = 'listening'
         this.log(`[peer-server] Listening on http://${host}:${this.boundPort}`)
-        resolve()
+        resolve('listening')
       })
     })
   }

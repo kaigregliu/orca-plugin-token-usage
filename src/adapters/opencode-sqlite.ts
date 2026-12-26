@@ -155,6 +155,47 @@ async function readDbMessageIds(dbPath: string): Promise<Set<string>> {
   return ids
 }
 
+function legacySessionMetaFingerprint(meta?: LegacySessionMeta): string {
+  if (!meta) return ''
+  return `${meta.directory ?? ''}|${meta.parentId ?? ''}`
+}
+
+function encodeLegacyMessageAux(
+  msgId: string,
+  sessionId: string,
+  inDb: boolean,
+  sMeta?: LegacySessionMeta
+): string {
+  return JSON.stringify([msgId, sessionId, inDb ? 1 : 0, legacySessionMetaFingerprint(sMeta)])
+}
+
+function decodeLegacyMessageAux(
+  aux?: string
+): { msgId: string; sessionId: string; inDb: boolean; sessionMetaFp: string } | null {
+  if (!aux || !aux.startsWith('[')) return null
+  try {
+    const parsed = JSON.parse(aux) as unknown
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 4 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string' &&
+      (parsed[2] === 0 || parsed[2] === 1) &&
+      typeof parsed[3] === 'string'
+    ) {
+      return {
+        msgId: parsed[0],
+        sessionId: parsed[1],
+        inDb: parsed[2] === 1,
+        sessionMetaFp: parsed[3]
+      }
+    }
+  } catch {
+    // Legacy v1 aux fingerprint string -> force re-parse once
+  }
+  return null
+}
+
 export function createOpenCodeLikeAdapter(config: {
   provider: LocalProviderId
   label: string
@@ -387,6 +428,14 @@ export function createOpenCodeLikeAdapter(config: {
         const dbCanon = legacy.dbPath ? canonicalizeFilePath(legacy.dbPath, platform) : null
 
         const sessionDirStat = fingerprintLegacySessionDir(legacy.storageDir)
+        const rootFp = `${dbFp}|${sessionDirStat.fingerprint}`
+        const storageCanon = canonicalizeFilePath(legacy.storageDir, platform)
+        const legacyRootKey = `opencode-leg-root::${provider}::${legacy.src.origin}::${legacy.src.env}::${storageCanon}`
+        activeFileKeys.push(legacyRootKey)
+        const prevRoot = ctx.cache[legacyRootKey]
+        const rootChanged = !prevRoot || (prevRoot.auxFingerprint ?? '') !== rootFp
+        let rootReadHadError = false
+
         let sessionMetaById: Map<string, LegacySessionMeta> | null = null
         const ensureSessionMetaById = () => {
           if (!sessionMetaById) {
@@ -398,10 +447,13 @@ export function createOpenCodeLikeAdapter(config: {
         const ensureDbMessageIds = async (): Promise<Set<string> | null> => {
           if (!dbCanon || !legacy.dbPath) return new Set()
           if (dbMessageIdsByCanon.has(dbCanon)) {
-            return dbMessageIdsByCanon.get(dbCanon) ?? null
+            const existing = dbMessageIdsByCanon.get(dbCanon) ?? null
+            if (existing === null) rootReadHadError = true
+            return existing
           }
           if (sqliteUnavailable) {
             dbMessageIdsByCanon.set(dbCanon, null)
+            rootReadHadError = true
             return null
           }
           try {
@@ -410,6 +462,7 @@ export function createOpenCodeLikeAdapter(config: {
             return ids
           } catch (err) {
             dbMessageIdsByCanon.set(dbCanon, null)
+            rootReadHadError = true
             if (err instanceof SqliteBackendUnavailableError) {
               pushWarning(err.message)
               sqliteUnavailable = true
@@ -431,10 +484,10 @@ export function createOpenCodeLikeAdapter(config: {
           try {
             stat = fs.statSync(msgPath)
           } catch {
+            rootReadHadError = true
             continue
           }
 
-          const auxFingerprint = `${dbFp}|${sessionDirStat.fingerprint}`
           const cacheKey = buildFileCacheKey(
             provider,
             legacy.src.origin,
@@ -443,14 +496,15 @@ export function createOpenCodeLikeAdapter(config: {
           )
           activeFileKeys.push(cacheKey)
           const cached = ctx.cache[cacheKey]
-          if (
-            cached &&
-            cached.mtimeMs === stat.mtimeMs &&
-            cached.size === stat.size &&
-            (cached.auxFingerprint ?? '') === auxFingerprint
-          ) {
-            cachedBuckets.push(...cached.buckets)
-            for (const b of cached.buckets) {
+          const fileStatsMatch =
+            Boolean(cached) &&
+            cached!.mtimeMs === stat.mtimeMs &&
+            cached!.size === stat.size
+
+          // Level 1 fast path: file unchanged AND root (opencode.db + storage/session) unchanged
+          if (fileStatsMatch && !rootChanged && decodeLegacyMessageAux(cached!.auxFingerprint) !== null) {
+            cachedBuckets.push(...cached!.buckets)
+            for (const b of cached!.buckets) {
               for (const sid of b.sessionIds) seenSessionIds.add(sid)
             }
             continue
@@ -459,6 +513,7 @@ export function createOpenCodeLikeAdapter(config: {
           try {
             const dbIds = await ensureDbMessageIds()
             if (dbIds === null) {
+              rootReadHadError = true
               if (legacy.dbPath) {
                 pushWarning(
                   `Skipped uncached legacy ${label} JSON files because ${path.basename(legacy.dbPath)} could not be read for deduplication`
@@ -467,13 +522,41 @@ export function createOpenCodeLikeAdapter(config: {
               continue
             }
 
+            // Level 2 per-message check: when opencode.db or another session changed, avoid re-parsing
+            // historical message JSONs whose own DB-dedup state and session metadata did not change
+            if (fileStatsMatch) {
+              const prevMeta = decodeLegacyMessageAux(cached!.auxFingerprint)
+              if (prevMeta) {
+                const nowInDb = dbIds.has(prevMeta.msgId)
+                const nowSessionMetaFp = legacySessionMetaFingerprint(
+                  ensureSessionMetaById().get(prevMeta.sessionId)
+                )
+                if (
+                  nowInDb === prevMeta.inDb &&
+                  nowSessionMetaFp === prevMeta.sessionMetaFp
+                ) {
+                  cachedBuckets.push(...cached!.buckets)
+                  for (const b of cached!.buckets) {
+                    for (const sid of b.sessionIds) seenSessionIds.add(sid)
+                  }
+                  continue
+                }
+              }
+            }
+
             const parsed = asRecord(JSON.parse(fs.readFileSync(msgPath, 'utf8')))
             const msgId = nonEmptyString(parsed?.id) ?? path.basename(msgPath, '.json')
-            if (!parsed || dbIds.has(msgId)) {
+            const sessionId =
+              nonEmptyString(parsed?.sessionID) ?? path.basename(path.dirname(msgPath))
+            const sMeta = ensureSessionMetaById().get(sessionId)
+            const inDb = dbIds.has(msgId)
+            const perMsgAux = encodeLegacyMessageAux(msgId, sessionId, inDb, sMeta)
+
+            if (!parsed || inDb) {
               updatedCacheEntries[cacheKey] = {
                 mtimeMs: stat.mtimeMs,
                 size: stat.size,
-                auxFingerprint,
+                auxFingerprint: perMsgAux,
                 sessionCount: 0,
                 buckets: [],
                 warnings: []
@@ -481,9 +564,6 @@ export function createOpenCodeLikeAdapter(config: {
               continue
             }
 
-            const sessionId =
-              nonEmptyString(parsed.sessionID) ?? path.basename(path.dirname(msgPath))
-            const sMeta = ensureSessionMetaById().get(sessionId)
             const rec = parseOpenCodeMessageData({
               provider,
               rawData: parsed,
@@ -506,13 +586,25 @@ export function createOpenCodeLikeAdapter(config: {
             updatedCacheEntries[cacheKey] = {
               mtimeMs: stat.mtimeMs,
               size: stat.size,
-              auxFingerprint,
+              auxFingerprint: perMsgAux,
               sessionCount: rec ? 1 : 0,
               buckets: recordsToCompactBuckets(fileRecords, { splitBySession: true }),
               warnings: []
             }
           } catch {
-            // Skip unreadable or malformed legacy message JSON
+            // Skip unreadable or malformed legacy message JSON, and defer root commit so next scan revalidates
+            rootReadHadError = true
+          }
+        }
+
+        if (rootChanged && !rootReadHadError) {
+          updatedCacheEntries[legacyRootKey] = {
+            mtimeMs: 0,
+            size: 0,
+            auxFingerprint: rootFp,
+            sessionCount: 0,
+            buckets: [],
+            warnings: []
           }
         }
       }
