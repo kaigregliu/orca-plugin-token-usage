@@ -254,10 +254,21 @@ async function fetchJsonWithTimeout(
   url: string,
   token: string,
   timeoutMs: number,
-  maxBytes: number = MAX_PEER_RESPONSE_BYTES
+  maxBytes: number = MAX_PEER_RESPONSE_BYTES,
+  externalSignal?: AbortSignal
 ): Promise<{ status: number; body: unknown }> {
+  if (externalSignal?.aborted) {
+    throw new Error('Request aborted')
+  }
   const controller = new AbortController()
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  if (typeof timer.unref === 'function') {
+    timer.unref()
+  }
   try {
     const res = await fetch(url, {
       method: 'GET',
@@ -315,12 +326,18 @@ async function fetchJsonWithTimeout(
     }
     return { status: res.status, body }
   } catch (err) {
+    if (externalSignal?.aborted) {
+      throw new Error('Request aborted')
+    }
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error(`Request timed out after ${timeoutMs}ms`)
     }
     throw err
   } finally {
     clearTimeout(timer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 }
 
@@ -329,6 +346,7 @@ export async function testPeerConnection(options: {
   token: string | null
   timeoutMs?: number
   maxBytes?: number
+  signal?: AbortSignal
 }): Promise<{
   ok: boolean
   latencyMs: number
@@ -349,7 +367,8 @@ export async function testPeerConnection(options: {
       `${baseUrl}/v1/meta`,
       options.token.trim(),
       options.timeoutMs ?? DEFAULT_PEER_TEST_TIMEOUT_MS,
-      options.maxBytes ?? MAX_PEER_RESPONSE_BYTES
+      options.maxBytes ?? MAX_PEER_RESPONSE_BYTES,
+      options.signal
     )
     const latencyMs = Date.now() - start
     if (status === 401) {
@@ -403,6 +422,7 @@ export async function pullRemotePeers(options: {
   maxBytes?: number
   fromMs?: number
   toMs?: number
+  signal?: AbortSignal
 }): Promise<PeerSyncResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_PEER_PULL_TIMEOUT_MS
   const maxBytes = options.maxBytes ?? MAX_PEER_RESPONSE_BYTES
@@ -480,7 +500,8 @@ export async function pullRemotePeers(options: {
           `${baseUrl}/v1/usage${suffix}`,
           options.token.trim(),
           timeoutMs,
-          maxBytes
+          maxBytes,
+          options.signal
         )
         if (status === 401) {
           return {
@@ -532,6 +553,21 @@ export async function pullRemotePeers(options: {
           platform: validated.platform,
           lastSyncedAt: now,
           buckets: validated.buckets
+        }
+        if (options.signal?.aborted) {
+          return {
+            status: {
+              id: peer.id,
+              name: peer.name,
+              baseUrl,
+              enabled: true,
+              ...peerMetaFields(cached),
+              status: 'offline',
+              lastSyncedAt: cached?.lastSyncedAt ?? null,
+              error: 'Request aborted'
+            },
+            snapshot: cached
+          }
         }
         await options.storage.setCached(peer.id, fresh)
 
