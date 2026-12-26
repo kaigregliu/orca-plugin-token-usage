@@ -284,6 +284,11 @@ export function parseClineUiMessagesFile(options: {
   return { records, taskId, warnings }
 }
 
+function taskHistoryEntryFingerprint(meta?: TaskHistoryMeta): string {
+  if (!meta) return ''
+  return `${meta.workspacePath ?? ''}|${meta.model ?? ''}|${meta.ts ?? ''}`
+}
+
 export function createClineFamilyAdapter(config: {
   provider: ClineFamilyProvider
   label: string
@@ -311,10 +316,11 @@ export function createClineFamilyAdapter(config: {
         discoverFiles: (src) => discoverClineUiMessageFiles(src.path),
         getAuxFingerprint: (src, filePath) => {
           const taskHistory = getTaskHistory(src.path)
-          const taskMetaFp = fileStatFingerprint(
-            path.join(path.dirname(filePath), 'task_metadata.json')
-          )
-          return `${taskHistory.fingerprint}|${taskMetaFp}`
+          const taskDir = path.dirname(filePath)
+          const taskId = path.basename(taskDir) || 'unknown-task'
+          const taskMetaFp = fileStatFingerprint(path.join(taskDir, 'task_metadata.json'))
+          const entryFp = taskHistoryEntryFingerprint(taskHistory.byTaskId.get(taskId))
+          return `${taskMetaFp}|${entryFp}`
         },
         parseFile: async ({ src, filePath, stat }) => {
           const taskHistory = getTaskHistory(src.path)

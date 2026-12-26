@@ -314,7 +314,8 @@ export const kimiAdapter: UsageAdapter = {
         const rootMeta = getRootMeta(filePath, src.path)
         const layout = resolveKimiWireLayout(filePath)
         const stateFp = fileStatFingerprint(layout.statePath)
-        return `${rootMeta.fingerprint}|${stateFp}`
+        const resolvedWorkDir = rootMeta.workDirByHash.get(layout.workspaceHashDir) ?? ''
+        return `${stateFp}|${resolvedWorkDir}|${rootMeta.defaultModel}`
       },
       parseFile: async ({ src, filePath, stat }) => {
         const rootMeta = getRootMeta(filePath, src.path)
