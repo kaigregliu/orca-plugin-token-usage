@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -2634,8 +2635,16 @@ describe('Token Usage Orca Worker integration', () => {
               params.value &&
               typeof params.value === 'object' &&
               !Array.isArray(params.value) &&
-              (params.value as Record<string, unknown>).__orcaSplitEntry === 1
+              (params.value as Record<string, unknown>).__orcaSplitEntry === 2
             ) {
+              assert.equal(
+                typeof (params.value as Record<string, unknown>).checksum,
+                'string'
+              )
+              assert.equal(
+                ((params.value as Record<string, unknown>).checksum as string).length,
+                64
+              )
               splitChunksWritten++
             }
             store500h.set(params.key, params.value)
@@ -2705,6 +2714,240 @@ describe('Token Usage Orca Worker integration', () => {
           query: { range: 'all' }
         })
         assert.equal(snapFullRescan500h.kpis.totalTokens, 25_000)
+
+        // --- R4 P1: Split-chunk valid-JSON corruption & shape corruption (misspelled buckets) ---
+        // 1. Valid-JSON split corruption: remove one complete bucket + comma from part 0 of 500-hour archived split entry
+        //    (keeping valid JSON syntax & part numbering) -> MUST reject via sha256 checksum mismatch and preserve persisted gen!
+        const archMeta = store500h.get('ephemeralArchiveMeta:v1') as { gen: number; chunks: number }
+        assert.ok(archMeta && archMeta.chunks >= 2)
+        const part0Key = `ephemeralArchiveChunk:v1:${archMeta.gen}:0`
+        const origPart0 = JSON.parse(JSON.stringify(store500h.get(part0Key))) as {
+          __orcaSplitEntry: 2
+          key: string
+          part: number
+          totalParts: number
+          checksum: string
+          data: string
+        }
+        assert.equal(origPart0.__orcaSplitEntry, 2)
+        // Splice out the first complete bucket object + trailing comma inside "buckets":[{...},...]
+        const bucketsStart = origPart0.data.indexOf('"buckets":[')
+        assert.ok(bucketsStart !== -1)
+        const firstObjStart = origPart0.data.indexOf('{', bucketsStart)
+        const firstObjEnd = origPart0.data.indexOf('},', firstObjStart)
+        assert.ok(firstObjStart !== -1 && firstObjEnd !== -1)
+        const corruptedPart0 = {
+          ...origPart0,
+          data:
+            origPart0.data.slice(0, firstObjStart) +
+            origPart0.data.slice(firstObjEnd + 2)
+        }
+        // Sanity check: concatenated reconstructed JSON is STILL syntactically valid JSON with 499 buckets!
+        let reassembledCorrupt = corruptedPart0.data
+        for (let p = 1; p < archMeta.chunks; p++) {
+          const pk = `ephemeralArchiveChunk:v1:${archMeta.gen}:${p}`
+          reassembledCorrupt += (store500h.get(pk) as { data: string }).data
+        }
+        const parsed499 = JSON.parse(reassembledCorrupt) as { buckets: unknown[] }
+        assert.equal(parsed499.buckets.length, 499, 'Corrupted split entry must still be valid 499-bucket JSON')
+
+        store500h.set(part0Key, corruptedPart0)
+        let splitChecksumErr: Error | null = null
+        try {
+          await workerMain.loadEphemeralArchive({
+            storage: {
+              async get(k: string) {
+                return (store500h.get(k) ?? null) as never
+              }
+            }
+          })
+        } catch (err) {
+          splitChecksumErr = err as Error
+        }
+        assert.ok(splitChecksumErr !== null, 'Split entry valid-JSON bucket removal must reject load')
+        assert.ok(splitChecksumErr!.message.includes('checksum mismatch'))
+
+        // Running worker refresh while split chunk is corrupted MUST refuse destructive overwrite (generation untouched!)
+        const metaBeforeCorruptRefresh = JSON.stringify(store500h.get('ephemeralArchiveMeta:v1'))
+        await worker500h.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        assert.equal(
+          JSON.stringify(store500h.get('ephemeralArchiveMeta:v1')),
+          metaBeforeCorruptRefresh,
+          'Worker must NOT overwrite persisted archive generation with 499-hour corrupted split entry'
+        )
+        // Restore intact part 0 -> full 500 hours load cleanly again
+        store500h.set(part0Key, origPart0)
+        const restored500 = await workerMain.loadEphemeralArchive({
+          storage: {
+            async get(k: string) {
+              return (store500h.get(k) ?? null) as never
+            }
+          }
+        })
+        assert.equal(restored500['conv-500h']!.buckets.length, 500)
+
+        // 2. Valid-JSON shape corruption: misspell `buckets` property on BOTH normal chunk AND split chunk (even with matching checksum)
+        // 2a. Normal (non-split) archive chunk with misspelled `bucktes`
+        const normalCorruptStore = new Map<string, unknown>([
+          ['ephemeralArchiveMeta:v1', { gen: 1, chunks: 1 }],
+          [
+            'ephemeralArchiveChunk:v1:1:0',
+            {
+              'conv-misspelled': {
+                archivedAt: nowSec * 1000,
+                bucktes: [mkBucket('conv-misspelled', 100, nowSec * 1000)]
+              }
+            }
+          ]
+        ])
+        let normalShapeErr: Error | null = null
+        try {
+          await workerMain.loadEphemeralArchive({
+            storage: {
+              async get(k: string) {
+                return (normalCorruptStore.get(k) ?? null) as never
+              }
+            }
+          })
+        } catch (err) {
+          normalShapeErr = err as Error
+        }
+        assert.ok(
+          normalShapeErr !== null,
+          'Misspelled buckets property in normal archive chunk must reject as incomplete (never return empty {})'
+        )
+        assert.ok(normalShapeErr!.message.includes('incomplete'))
+
+        // 2b. Split archive chunk with misspelled `bucktes` AND a matching recomputed sha256 checksum
+        const badSplitPayload = JSON.stringify({
+          archivedAt: nowSec * 1000,
+          bucktes: [mkBucket('conv-split-misspelled', 100, nowSec * 1000)]
+        })
+        const badSplitKey = 'conv-split-misspelled'
+        const badSplitChecksum = crypto
+          .createHash('sha256')
+          .update('orca-token-usage:split-entry:v2\0')
+          .update(String(Buffer.byteLength(badSplitKey, 'utf8')))
+          .update(':')
+          .update(badSplitKey)
+          .update('\0')
+          .update(badSplitPayload)
+          .digest('hex')
+        const splitShapeStore = new Map<string, unknown>([
+          ['ephemeralArchiveMeta:v1', { gen: 1, chunks: 1 }],
+          [
+            'ephemeralArchiveChunk:v1:1:0',
+            {
+              __orcaSplitEntry: 2,
+              key: badSplitKey,
+              part: 0,
+              totalParts: 1,
+              checksum: badSplitChecksum,
+              data: badSplitPayload
+            }
+          ]
+        ])
+        let splitShapeErr: Error | null = null
+        try {
+          await workerMain.loadEphemeralArchive({
+            storage: {
+              async get(k: string) {
+                return (splitShapeStore.get(k) ?? null) as never
+              }
+            }
+          })
+        } catch (err) {
+          splitShapeErr = err as Error
+        }
+        assert.ok(
+          splitShapeErr !== null,
+          'Misspelled buckets property in split archive chunk must reject as incomplete'
+        )
+        assert.ok(splitShapeErr!.message.includes('incomplete'))
+
+        // 2c. Misspelled `bucktes` in fileScanCache entry also rejects as incomplete
+        const badCacheShapeStore = new Map<string, unknown>([
+          ['fileScanCacheMeta:v2', { gen: 1, chunks: 1 }],
+          [
+            'fileScanCacheChunk:v2:1:0',
+            {
+              'antigravity::orca::native::/tmp/c.db': {
+                mtimeMs: nowSec * 1000,
+                size: 4096,
+                sessionCount: 1,
+                bucktes: [mkBucket('c', 100, nowSec * 1000)],
+                warnings: []
+              }
+            }
+          ]
+        ])
+        let cacheShapeErr: Error | null = null
+        try {
+          await workerMain.loadFileCache({
+            storage: {
+              async get(k: string) {
+                return (badCacheShapeStore.get(k) ?? null) as never
+              }
+            }
+          })
+        } catch (err) {
+          cacheShapeErr = err as Error
+        }
+        assert.ok(
+          cacheShapeErr !== null,
+          'Misspelled buckets property in fileScanCache chunk must reject as incomplete'
+        )
+        assert.ok(cacheShapeErr!.message.includes('incomplete'))
+
+        // 2d. Mounted worker with misspelled buckets in persisted archive refuses destructive overwrite (preserves gen 1)
+        const hostMisspelled = mockHost({
+          settings: {
+            machineAlias: 'Shape Guard Rig',
+            enableAntigravity: true,
+            enableCodex: false,
+            enableKimi: false,
+            enableClaude: false,
+            disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+            enableWslScan: false,
+            showCostEstimates: false,
+            showCostInStatusBar: false,
+            refreshIntervalSec: 3600,
+            customPathsJson: '[]',
+            peerServerEnabled: false,
+            peerServerHost: '127.0.0.1',
+            peerServerPort: 17831,
+            remotePeersJson: '[]'
+          },
+          results: {
+            'project.list': { projects: [], truncated: false },
+            'workspace.list': { workspaces: [], truncated: false },
+            'agent.listSessions': { sessions: [], truncated: false },
+            'storage.get': (params: { key: string }) => ({
+              value: (normalCorruptStore.get(params.key) ?? null) as never
+            }),
+            'storage.set': (params: { key: string; value: unknown }) => {
+              normalCorruptStore.set(params.key, params.value)
+              return { ok: true }
+            },
+            'storage.delete': (params: { key: string }) => {
+              normalCorruptStore.delete(params.key)
+              return { ok: true }
+            },
+            'storage.keys': () => ({ keys: [...normalCorruptStore.keys()] })
+          }
+        })
+        const metaBeforeShapeRefresh = JSON.stringify(normalCorruptStore.get('ephemeralArchiveMeta:v1'))
+        const workerShape = await mountWorker(workerMain, { host: hostMisspelled })
+        try {
+          await workerShape.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+          assert.equal(
+            JSON.stringify(normalCorruptStore.get('ephemeralArchiveMeta:v1')),
+            metaBeforeShapeRefresh,
+            'Mounted worker must preserve previous archive generation when shape corruption is detected'
+          )
+        } finally {
+          await workerShape.deactivate()
+        }
       } finally {
         await worker500h.deactivate()
       }

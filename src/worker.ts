@@ -30,7 +30,8 @@ import {
   isValidHttpBaseUrl,
   normalizePeerBaseUrl,
   pullRemotePeers,
-  testPeerConnection
+  testPeerConnection,
+  validateRemoteBucketWithReason
 } from './peer-client.ts'
 import { PeerHttpServer } from './peer-server.ts'
 import { cloneDefaultPricing, sanitizePricingTable } from './pricing.ts'
@@ -394,23 +395,51 @@ async function saveChunkedStorage(
   }
 }
 
+const SPLIT_ENTRY_VERSION = 2
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 type SplitEntryChunk = {
-  __orcaSplitEntry: 1
+  __orcaSplitEntry: 2
   key: string
   part: number
   totalParts: number
+  checksum: string
   data: string
 }
 
-function isSplitEntryChunk(chunk: Record<string, unknown>): chunk is SplitEntryChunk {
-  return (
-    chunk.__orcaSplitEntry === 1 &&
-    typeof chunk.key === 'string' &&
-    typeof chunk.part === 'number' &&
-    typeof chunk.totalParts === 'number' &&
-    typeof chunk.data === 'string' &&
-    Object.keys(chunk).length === 5
-  )
+function computeSplitEntryChecksum(key: string, serializedEntryJson: string): string {
+  return crypto
+    .createHash('sha256')
+    .update('orca-token-usage:split-entry:v2\0')
+    .update(String(Buffer.byteLength(key, 'utf8')))
+    .update(':')
+    .update(key)
+    .update('\0')
+    .update(serializedEntryJson)
+    .digest('hex')
+}
+
+function parseSplitEntryChunk(chunk: Record<string, unknown>): SplitEntryChunk | null {
+  if (
+    chunk.__orcaSplitEntry !== SPLIT_ENTRY_VERSION ||
+    typeof chunk.key !== 'string' ||
+    chunk.key.length === 0 ||
+    typeof chunk.part !== 'number' ||
+    !Number.isInteger(chunk.part) ||
+    typeof chunk.totalParts !== 'number' ||
+    !Number.isInteger(chunk.totalParts) ||
+    chunk.totalParts <= 0 ||
+    chunk.part < 0 ||
+    chunk.part >= chunk.totalParts ||
+    typeof chunk.checksum !== 'string' ||
+    !SHA256_HEX_RE.test(chunk.checksum) ||
+    typeof chunk.data !== 'string' ||
+    Object.keys(chunk).length !== 6
+  ) {
+    return null
+  }
+  return chunk as SplitEntryChunk
 }
 
 function sliceStringByJsonBudget(str: string, maxJsonBytes: number): string[] {
@@ -473,19 +502,22 @@ function packRecordChunks(record: Record<string, unknown>): JsonValue[] {
   let currentBytes = 2 // "{}"
 
   for (const [k, v] of Object.entries(record)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+    if (FORBIDDEN_RECORD_KEYS.has(k)) continue
     const strictEntry = toStrictJson(v)
     const pairJson = `${JSON.stringify(k)}:${JSON.stringify(strictEntry)}`
     const pairBytes = Buffer.byteLength(pairJson, 'utf8')
 
     if (2 + pairBytes > MAX_CACHE_CHUNK_BYTES) {
-      // Persist oversized single entry across multiple strict-JSON split chunks rather than dropping it
+      // Persist oversized single entry across multiple strict-JSON split chunks with sha256 integrity
+      const serialized = JSON.stringify(strictEntry)
+      const checksum = computeSplitEntryChecksum(k, serialized)
       const overhead = Buffer.byteLength(
         JSON.stringify({
-          __orcaSplitEntry: 1,
+          __orcaSplitEntry: SPLIT_ENTRY_VERSION,
           key: k,
           part: 999_999,
           totalParts: 999_999,
+          checksum,
           data: ''
         }),
         'utf8'
@@ -494,14 +526,14 @@ function packRecordChunks(record: Record<string, unknown>): JsonValue[] {
       if (dataBudget < 1024) {
         throw new Error(`Storage entry key exceeds chunk byte budget: ${k.slice(0, 64)}`)
       }
-      const serialized = JSON.stringify(strictEntry)
       const slices = sliceStringByJsonBudget(serialized, dataBudget)
       for (let p = 0; p < slices.length; p++) {
         const splitChunk: SplitEntryChunk = {
-          __orcaSplitEntry: 1,
+          __orcaSplitEntry: SPLIT_ENTRY_VERSION,
           key: k,
           part: p,
           totalParts: slices.length,
+          checksum,
           data: slices[p]!
         }
         if (Buffer.byteLength(JSON.stringify(splitChunk), 'utf8') > MAX_CACHE_CHUNK_BYTES) {
@@ -534,7 +566,10 @@ function unpackRecordChunks(
   label: string
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = Object.create(null)
-  const splitGroups = new Map<string, { totalParts: number; parts: Map<number, string> }>()
+  const splitGroups = new Map<
+    string,
+    { totalParts: number; checksum: string; parts: Map<number, string> }
+  >()
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i]
@@ -542,40 +577,56 @@ function unpackRecordChunks(
       throw new Error(`${label} load incomplete: chunk ${i} is malformed`)
     }
     const rec = chunk as Record<string, unknown>
-    if (isSplitEntryChunk(rec)) {
-      if (
-        !Number.isInteger(rec.totalParts) ||
-        rec.totalParts <= 0 ||
-        !Number.isInteger(rec.part) ||
-        rec.part < 0 ||
-        rec.part >= rec.totalParts
-      ) {
+    if (Object.hasOwn(rec, '__orcaSplitEntry')) {
+      const split = parseSplitEntryChunk(rec)
+      if (!split) {
         throw new Error(`${label} load incomplete: chunk ${i} has invalid split metadata`)
       }
-      if (rec.key === '__proto__' || rec.key === 'constructor' || rec.key === 'prototype') {
-        continue
+      if (FORBIDDEN_RECORD_KEYS.has(split.key)) {
+        throw new Error(`${label} load incomplete: chunk ${i} has forbidden split key`)
       }
-      let group = splitGroups.get(rec.key)
+      let group = splitGroups.get(split.key)
       if (!group) {
-        group = { totalParts: rec.totalParts, parts: new Map() }
-        splitGroups.set(rec.key, group)
-      } else if (group.totalParts !== rec.totalParts) {
-        throw new Error(`${label} load incomplete: inconsistent split totalParts for ${rec.key}`)
+        group = {
+          totalParts: split.totalParts,
+          checksum: split.checksum,
+          parts: new Map()
+        }
+        splitGroups.set(split.key, group)
+      } else {
+        if (group.totalParts !== split.totalParts) {
+          throw new Error(
+            `${label} load incomplete: inconsistent split totalParts for ${split.key}`
+          )
+        }
+        if (group.checksum !== split.checksum) {
+          throw new Error(
+            `${label} load incomplete: inconsistent split checksum for ${split.key}`
+          )
+        }
       }
-      if (group.parts.has(rec.part)) {
-        throw new Error(`${label} load incomplete: duplicate split part ${rec.part} for ${rec.key}`)
+      if (group.parts.has(split.part)) {
+        throw new Error(
+          `${label} load incomplete: duplicate split part ${split.part} for ${split.key}`
+        )
       }
-      group.parts.set(rec.part, rec.data)
+      group.parts.set(split.part, split.data)
       continue
     }
 
     for (const [k, v] of Object.entries(rec)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+      if (FORBIDDEN_RECORD_KEYS.has(k)) continue
+      if (Object.hasOwn(merged, k)) {
+        throw new Error(`${label} load incomplete: duplicate key ${k}`)
+      }
       merged[k] = v
     }
   }
 
   for (const [key, group] of splitGroups.entries()) {
+    if (Object.hasOwn(merged, key)) {
+      throw new Error(`${label} load incomplete: duplicate split/normal key ${key}`)
+    }
     if (group.parts.size !== group.totalParts) {
       throw new Error(
         `${label} load incomplete: split entry ${key} missing parts (${group.parts.size}/${group.totalParts})`
@@ -589,8 +640,13 @@ function unpackRecordChunks(
       }
       ordered[p] = partData
     }
+    const reconstructed = ordered.join('')
+    const actualChecksum = computeSplitEntryChecksum(key, reconstructed)
+    if (actualChecksum !== group.checksum) {
+      throw new Error(`${label} load incomplete: split entry ${key} checksum mismatch`)
+    }
     try {
-      merged[key] = JSON.parse(ordered.join('')) as unknown
+      merged[key] = JSON.parse(reconstructed) as unknown
     } catch (err) {
       throw new Error(
         `${label} load incomplete: split entry ${key} JSON parse failed: ${err instanceof Error ? err.message : String(err)}`
@@ -599,6 +655,108 @@ function unpackRecordChunks(
   }
 
   return merged
+}
+
+function validatePersistedFileCacheEntry(
+  key: string,
+  raw: unknown
+): FileScanCache[string] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`File scan cache load incomplete: entry ${key} is malformed`)
+  }
+  const o = raw as Record<string, unknown>
+  if (typeof o.mtimeMs !== 'number' || !Number.isFinite(o.mtimeMs) || o.mtimeMs < 0) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid mtimeMs`)
+  }
+  if (typeof o.size !== 'number' || !Number.isFinite(o.size) || o.size < 0) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid size`)
+  }
+  if (
+    o.walMtimeMs !== undefined &&
+    (typeof o.walMtimeMs !== 'number' || !Number.isFinite(o.walMtimeMs) || o.walMtimeMs < 0)
+  ) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid walMtimeMs`)
+  }
+  if (
+    o.walSize !== undefined &&
+    (typeof o.walSize !== 'number' || !Number.isFinite(o.walSize) || o.walSize < 0)
+  ) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid walSize`)
+  }
+  if (o.auxFingerprint !== undefined && typeof o.auxFingerprint !== 'string') {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid auxFingerprint`)
+  }
+  if (
+    typeof o.sessionCount !== 'number' ||
+    !Number.isInteger(o.sessionCount) ||
+    o.sessionCount < 0
+  ) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid sessionCount`)
+  }
+  if (!Array.isArray(o.buckets)) {
+    throw new Error(`File scan cache load incomplete: entry ${key} missing buckets array`)
+  }
+  if (!Array.isArray(o.warnings) || !o.warnings.every((w) => typeof w === 'string')) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid warnings array`)
+  }
+
+  for (let i = 0; i < o.buckets.length; i++) {
+    const rawBucket = o.buckets[i]
+    const check = validateRemoteBucketWithReason(rawBucket)
+    if (!check.ok) {
+      const detail = check.field ? `${check.field} ${check.error}` : check.error
+      throw new Error(
+        `File scan cache load incomplete: entry ${key} bucket[${i}] is invalid (${detail})`
+      )
+    }
+    const ws = (rawBucket as Record<string, unknown>).workspacePath
+    if (ws !== undefined && typeof ws !== 'string') {
+      throw new Error(
+        `File scan cache load incomplete: entry ${key} bucket[${i}] has invalid workspacePath`
+      )
+    }
+  }
+
+  return raw as FileScanCache[string]
+}
+
+function validatePersistedArchiveEntry(sessionId: string, raw: unknown): void {
+  if (!sessionId || !sessionId.trim() || FORBIDDEN_RECORD_KEYS.has(sessionId)) {
+    throw new Error(`Ephemeral archive load incomplete: invalid session key ${String(sessionId)}`)
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Ephemeral archive load incomplete: entry ${sessionId} is malformed`)
+  }
+  const o = raw as Record<string, unknown>
+  if (typeof o.archivedAt !== 'number' || !Number.isFinite(o.archivedAt) || o.archivedAt <= 0) {
+    throw new Error(`Ephemeral archive load incomplete: entry ${sessionId} has invalid archivedAt`)
+  }
+  if (!Array.isArray(o.buckets) || o.buckets.length === 0) {
+    throw new Error(
+      `Ephemeral archive load incomplete: entry ${sessionId} missing or empty buckets array`
+    )
+  }
+  for (let i = 0; i < o.buckets.length; i++) {
+    const rawBucket = o.buckets[i]
+    const check = validateRemoteBucketWithReason(rawBucket)
+    if (!check.ok) {
+      const detail = check.field ? `${check.field} ${check.error}` : check.error
+      throw new Error(
+        `Ephemeral archive load incomplete: entry ${sessionId} bucket[${i}] is invalid (${detail})`
+      )
+    }
+    if (check.bucket.provider !== 'antigravity' || check.bucket.sessionIds.length === 0) {
+      throw new Error(
+        `Ephemeral archive load incomplete: entry ${sessionId} bucket[${i}] is not a valid antigravity session bucket`
+      )
+    }
+    const ws = (rawBucket as Record<string, unknown>).workspacePath
+    if (ws !== undefined && typeof ws !== 'string') {
+      throw new Error(
+        `Ephemeral archive load incomplete: entry ${sessionId} bucket[${i}] has invalid workspacePath`
+      )
+    }
+  }
 }
 
 export async function loadFileCache(
@@ -617,7 +775,7 @@ export async function loadFileCache(
   const rawMerged = unpackRecordChunks(loaded.chunks, 'File scan cache')
   const merged: FileScanCache = {}
   for (const [k, v] of Object.entries(rawMerged)) {
-    merged[k] = v as FileScanCache[string]
+    merged[k] = validatePersistedFileCacheEntry(k, v)
   }
   return merged
 }
@@ -657,6 +815,9 @@ export async function loadEphemeralArchive(
   }
 
   const merged = unpackRecordChunks(loaded.chunks, 'Ephemeral archive')
+  for (const [sessionId, entry] of Object.entries(merged)) {
+    validatePersistedArchiveEntry(sessionId, entry)
+  }
   // Preserve all persisted entries from staged Phase-1 generations without premature cap eviction on load
   return sanitizeEphemeralArchive(merged, Infinity)
 }
