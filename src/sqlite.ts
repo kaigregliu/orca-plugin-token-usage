@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 export interface SqliteReader {
   hasTable(name: string): boolean
@@ -100,6 +101,31 @@ function wrapNodeSqliteDb(db: NodeSqliteDatabase): SqliteReader {
   }
 }
 
+const IDLE_IMMUTABLE_WAL_MS = 60_000
+
+function hasWalSidecarFiles(dbPath: string): boolean {
+  return fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`)
+}
+
+function readSqliteHeaderInfo(dbPath: string): { isWalMode: boolean; mtimeMs: number } {
+  try {
+    const st = fs.statSync(dbPath)
+    const fd = fs.openSync(dbPath, 'r')
+    try {
+      const hdr = Buffer.alloc(20)
+      const bytesRead = fs.readSync(fd, hdr, 0, 20, 0)
+      const isSqlite =
+        bytesRead >= 20 && hdr.subarray(0, 16).toString('utf8') === 'SQLite format 3\0'
+      const isWalMode = isSqlite && (hdr[18] === 2 || hdr[19] === 2)
+      return { isWalMode, mtimeMs: st.mtimeMs }
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return { isWalMode: false, mtimeMs: Date.now() }
+  }
+}
+
 export async function withReadOnlySqlite<T>(
   dbPath: string,
   fn: (reader: SqliteReader) => T | Promise<T>
@@ -109,10 +135,20 @@ export async function withReadOnlySqlite<T>(
     throw new SqliteBackendUnavailableError()
   }
 
-  const hasWalOrShm = fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`)
+  const hasWalOrShm = hasWalSidecarFiles(dbPath)
 
   let db: NodeSqliteDatabase | null = null
   let tmpDir: string | null = null
+
+  const closeCurrentDb = (): void => {
+    if (!db) return
+    try {
+      db.close()
+    } catch {
+      // Ignore close failure
+    }
+    db = null
+  }
 
   const openFromTempCopy = (): void => {
     const copied = copySqliteSnapshotToTemp(dbPath)
@@ -124,36 +160,50 @@ export async function withReadOnlySqlite<T>(
 
   try {
     if (hasWalOrShm) {
-      // WAL/SHM present: always copy trio to temp dir so live sessions are never blocked
+      // WAL/SHM present: always copy to temp dir so live sessions are never blocked and uncommitted
+      // WAL frames are always recovered (never use immutable=1 when -wal/-shm exist).
       openFromTempCopy()
     } else {
-      try {
-        db = new nodeSqlite.DatabaseSync(dbPath, { open: true, readOnly: true })
-        // Probe schema table once during open phase to detect lock/WAL-open errors before running fn
-        db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").all()
-      } catch {
-        if (db) {
+      const { isWalMode, mtimeMs } = readSqliteHeaderInfo(dbPath)
+      if (isWalMode) {
+        // Opening a WAL-mode DB directly without immutable=1 causes SQLite to create -wal/-shm
+        // sidecars in the source directory. For recently modified or UNC WAL DBs, copy to temp to
+        // avoid any concurrent writer race; for idle local closed WAL DBs with no sidecars, open
+        // via ?immutable=1 URI and re-verify no sidecars appeared before running caller queries.
+        const isUnc = dbPath.startsWith('\\\\')
+        const isIdle = Date.now() - mtimeMs >= IDLE_IMMUTABLE_WAL_MS
+        if (!isUnc && isIdle) {
           try {
-            db.close()
+            const uri = `${pathToFileURL(dbPath).href}?immutable=1`
+            db = new nodeSqlite.DatabaseSync(uri, { open: true, readOnly: true })
+            db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').all()
+            if (hasWalSidecarFiles(dbPath)) {
+              closeCurrentDb()
+              openFromTempCopy()
+            }
           } catch {
-            // Ignore close failure
+            closeCurrentDb()
+            openFromTempCopy()
           }
-          db = null
+        } else {
+          openFromTempCopy()
         }
-        openFromTempCopy()
+      } else {
+        try {
+          db = new nodeSqlite.DatabaseSync(dbPath, { open: true, readOnly: true })
+          // Probe schema table once during open phase to detect lock/WAL-open errors before running fn
+          db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').all()
+        } catch {
+          closeCurrentDb()
+          openFromTempCopy()
+        }
       }
     }
 
     // Run caller callback exactly once; errors thrown by fn propagate directly without retrying
     return await fn(wrapNodeSqliteDb(db!))
   } finally {
-    if (db) {
-      try {
-        db.close()
-      } catch {
-        // Ignore close failure
-      }
-    }
+    closeCurrentDb()
     if (tmpDir) {
       safeRemoveDir(tmpDir)
     }

@@ -502,4 +502,186 @@ describe('Antigravity protobuf decoder & SQLite WAL adapter', () => {
       '\\\\wsl.localhost\\Ubuntu\\home\\dev\\app'
     )
   })
+
+  test('backfills unmatched steps.metadata field 9 turns without double-counting gen_metadata rows', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-ag-step-fb-'))
+    try {
+      const convDir = path.join(tmpRoot, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, 'conv-step-fallback.db')
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+
+      const ts1 = 1_798_500_000
+      const ts2 = 1_798_501_000
+      const ts3 = 1_798_502_000
+
+      // Turn 1: present in BOTH gen_metadata (with modelName 'gemini-4-neon' for enum 1535) and steps field 9
+      const u1 = buildUsageBytes({
+        modelEnum: 1535,
+        uncachedInput: 1000,
+        cacheRead: 5000,
+        totalOutput: 400,
+        thinking: 100,
+        visibleOutput: 300,
+        requestId: 'req-matched-1'
+      })
+      const g1 = Buffer.concat([
+        encodeProtoBytesField(
+          1,
+          Buffer.concat([encodeProtoBytesField(4, u1), encodeProtoBytesField(19, 'gemini-4-neon')])
+        )
+      ])
+      // Null/empty gen_metadata row (only modelEnum, 0 tokens -> decodes to null)
+      const gEmpty = Buffer.concat([
+        encodeProtoBytesField(1, encodeProtoBytesField(4, encodeProtoVarintField(1, 1535)))
+      ])
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, g1)
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, gEmpty)
+
+      // Turn 2: present ONLY in steps.metadata field 9 (missing from gen_metadata) + duplicate step with same requestId
+      const u2 = buildUsageBytes({
+        modelEnum: 1535,
+        uncachedInput: 2000,
+        cacheRead: 9000,
+        totalOutput: 700,
+        thinking: 200,
+        visibleOutput: 500,
+        requestId: 'req-step-only-2'
+      })
+      // Turn 3: step-only without requestId
+      const u3 = buildUsageBytes({
+        modelEnum: 1556,
+        uncachedInput: 300,
+        cacheRead: 0,
+        totalOutput: 100,
+        thinking: 20,
+        visibleOutput: 80
+      })
+
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, buildStepMetaBlob(ts1, u1))
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, buildStepMetaBlob(ts2, u2))
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(2, buildStepMetaBlob(ts2, u2)) // duplicate reqId must be ignored
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(3, buildStepMetaBlob(ts3, u3))
+      db.close()
+
+      // Also test a DB with steps table ONLY (no gen_metadata table at all)
+      const stepsOnlyPath = path.join(convDir, 'conv-steps-only.db')
+      const db2 = new DatabaseSync(stepsOnlyPath)
+      db2.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      db2.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(
+        0,
+        buildStepMetaBlob(
+          ts3,
+          buildUsageBytes({
+            modelEnum: 1532,
+            uncachedInput: 500,
+            cacheRead: 1500,
+            totalOutput: 250,
+            thinking: 50,
+            visibleOutput: 200,
+            requestId: 'req-only-steps-table'
+          })
+        )
+      )
+      db2.close()
+
+      const res = await antigravityAdapter.scan({
+        machineId: 'm1',
+        platform: 'win32',
+        sources: [
+          {
+            id: 'ag:0',
+            provider: 'antigravity',
+            path: tmpRoot,
+            label: 'AG',
+            origin: 'orca',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+
+      const conv1 = res.records.filter((r) => r.sessionId === 'conv-step-fallback')
+      assert.equal(conv1.length, 3, 'Expected 1 gen_metadata turn + 2 unique step-only turns (zero double-count)')
+      const totalInput = conv1.reduce((s, r) => s + r.inputTokens, 0)
+      const totalCache = conv1.reduce((s, r) => s + r.cacheReadTokens, 0)
+      const totalOutput = conv1.reduce((s, r) => s + r.outputTokens, 0)
+      const totalReasoning = conv1.reduce((s, r) => s + r.reasoningTokens, 0)
+      assert.equal(totalInput, 3300)
+      assert.equal(totalCache, 14000)
+      assert.equal(totalOutput, 880)
+      assert.equal(totalReasoning, 320)
+
+      // Step-only turn with enum 1535 inherits DB-learned modelName 'gemini-4-neon'
+      const step2Rec = conv1.find((r) => r.dedupKey.endsWith(':step:1'))
+      assert.ok(step2Rec)
+      assert.equal(step2Rec!.model, 'gemini-4-neon')
+      assert.equal(step2Rec!.timestampMs, ts2 * 1000 + 500)
+
+      // Steps-only DB (no gen_metadata table) still decodes cleanly
+      const conv2 = res.records.filter((r) => r.sessionId === 'conv-steps-only')
+      assert.equal(conv2.length, 1)
+      assert.equal(conv2[0]!.model, 'gemini-4-neon')
+      assert.equal(conv2[0]!.inputTokens, 500)
+      assert.equal(conv2[0]!.cacheReadTokens, 1500)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('withReadOnlySqlite reads live WAL, recently-closed WAL, idle WAL, and non-WAL DBs without creating sidecars', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-sqlite-wal-safe-'))
+    try {
+      // 1. Recently closed WAL DB -> reads cleanly and creates ZERO -wal/-shm sidecars
+      const recentWalPath = path.join(tmpRoot, 'recent-wal.db')
+      const w1 = new DatabaseSync(recentWalPath)
+      w1.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES (\'recent-ok\');')
+      w1.close()
+      assert.equal(fs.existsSync(`${recentWalPath}-wal`), false)
+      assert.equal(fs.existsSync(`${recentWalPath}-shm`), false)
+      const r1 = await withReadOnlySqlite(recentWalPath, (db) => db.all<{ v: string }>('SELECT v FROM t'))
+      assert.equal(r1[0]?.v, 'recent-ok')
+      assert.equal(fs.existsSync(`${recentWalPath}-wal`), false)
+      assert.equal(fs.existsSync(`${recentWalPath}-shm`), false)
+
+      // 2. Idle (>60s) closed WAL DB -> reads cleanly via immutable URI and creates ZERO sidecars
+      const idleWalPath = path.join(tmpRoot, 'idle #1 wal.db')
+      const w2 = new DatabaseSync(idleWalPath)
+      w2.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES (\'idle-ok\');')
+      w2.close()
+      const oldDate = new Date(Date.now() - 120_000)
+      fs.utimesSync(idleWalPath, oldDate, oldDate)
+      const r2 = await withReadOnlySqlite(idleWalPath, (db) => db.all<{ v: string }>('SELECT v FROM t'))
+      assert.equal(r2[0]?.v, 'idle-ok')
+      assert.equal(fs.existsSync(`${idleWalPath}-wal`), false)
+      assert.equal(fs.existsSync(`${idleWalPath}-shm`), false)
+
+      // 3. Live open WAL DB with uncheckpointed -wal frames -> recovers uncommitted row
+      const liveWalPath = path.join(tmpRoot, 'live-wal.db')
+      const w3 = new DatabaseSync(liveWalPath)
+      w3.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (v TEXT); INSERT INTO t VALUES (\'live-uncommitted\');')
+      try {
+        const r3 = await withReadOnlySqlite(liveWalPath, (db) => db.all<{ v: string }>('SELECT v FROM t'))
+        assert.equal(r3[0]?.v, 'live-uncommitted')
+      } finally {
+        w3.close()
+      }
+
+      // 4. Non-WAL (DELETE journal) DB -> reads cleanly with zero sidecars
+      const nonWalPath = path.join(tmpRoot, 'non-wal.db')
+      const w4 = new DatabaseSync(nonWalPath)
+      w4.exec('PRAGMA journal_mode = DELETE; CREATE TABLE t (v TEXT); INSERT INTO t VALUES (\'delete-mode-ok\');')
+      w4.close()
+      const r4 = await withReadOnlySqlite(nonWalPath, (db) => db.all<{ v: string }>('SELECT v FROM t'))
+      assert.equal(r4[0]?.v, 'delete-mode-ok')
+      assert.equal(fs.existsSync(`${nonWalPath}-wal`), false)
+      assert.equal(fs.existsSync(`${nonWalPath}-shm`), false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

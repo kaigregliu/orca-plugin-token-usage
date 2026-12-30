@@ -4,6 +4,7 @@ import os from 'node:os'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { FileScanCache } from './adapters/index.ts'
 import {
+  type EphemeralSessionArchive,
   type MachineBucketsInput,
   PLUGIN_VERSION,
   buildDashboardSnapshot,
@@ -12,7 +13,8 @@ import {
   formatCostUsd,
   formatSummaryText,
   formatTokensCompact,
-  runLocalScan
+  runLocalScan,
+  sanitizeEphemeralArchive
 } from './aggregator.ts'
 import { toStrictJson } from './json.ts'
 import {
@@ -51,6 +53,8 @@ const STORAGE_KEYS = {
   machineId: 'machineId',
   fileCacheMeta: 'fileScanCacheMeta:v2',
   fileCacheChunkPrefix: 'fileScanCacheChunk:v2:',
+  ephemeralArchiveMeta: 'ephemeralArchiveMeta:v1',
+  ephemeralArchiveChunkPrefix: 'ephemeralArchiveChunk:v1:',
   pricing: 'pricingTable:v1',
   peerCacheMetaPrefix: 'peerCacheMeta:v2:',
   peerCacheChunkPrefix: 'peerCacheChunk:v2:'
@@ -363,6 +367,74 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
     safeLog(
       orca,
       `[storage] Failed to persist file cache: ${err instanceof Error ? err.message : String(err)}`
+    )
+  }
+}
+
+export async function loadEphemeralArchive(
+  orca: Pick<OrcaWorkerApi, 'storage'>
+): Promise<EphemeralSessionArchive> {
+  const merged: Record<string, unknown> = Object.create(null)
+  try {
+    const loaded = await loadChunkedStorage(
+      orca.storage,
+      STORAGE_KEYS.ephemeralArchiveMeta,
+      STORAGE_KEYS.ephemeralArchiveChunkPrefix
+    )
+    if (!loaded) return {}
+    for (const chunk of loaded.chunks) {
+      if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) continue
+      for (const [k, v] of Object.entries(chunk as Record<string, unknown>)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+        merged[k] = v
+      }
+    }
+  } catch {
+    // Missing or corrupted archive degrades gracefully to empty
+    return {}
+  }
+  return sanitizeEphemeralArchive(merged)
+}
+
+export async function saveEphemeralArchive(
+  orca: Pick<OrcaWorkerApi, 'storage' | 'log'>,
+  archive: EphemeralSessionArchive
+): Promise<void> {
+  try {
+    const clean = sanitizeEphemeralArchive(archive)
+    const chunks: JsonValue[] = []
+    let current: EphemeralSessionArchive = {}
+    let currentBytes = 2
+
+    for (const [k, v] of Object.entries(clean)) {
+      const strictEntry = toStrictJson(v)
+      const entrySize = Buffer.byteLength(JSON.stringify({ [k]: strictEntry }), 'utf8')
+      if (entrySize > MAX_CACHE_CHUNK_BYTES) {
+        // Skip single oversized archived session so all other entries still persist safely
+        continue
+      }
+      if (currentBytes + entrySize > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
+        chunks.push(current as unknown as JsonValue)
+        current = {}
+        currentBytes = 2
+      }
+      current[k] = strictEntry as unknown as EphemeralSessionArchive[string]
+      currentBytes += entrySize
+    }
+    if (Object.keys(current).length > 0) {
+      chunks.push(current as unknown as JsonValue)
+    }
+
+    await saveChunkedStorage(
+      orca.storage,
+      STORAGE_KEYS.ephemeralArchiveMeta,
+      STORAGE_KEYS.ephemeralArchiveChunkPrefix,
+      chunks
+    )
+  } catch (err) {
+    safeLog(
+      orca as OrcaWorkerApi,
+      `[storage] Failed to persist ephemeral archive: ${err instanceof Error ? err.message : String(err)}`
     )
   }
 }
@@ -823,12 +895,17 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
   const settingsSnapshot = rt.settings
 
   try {
-    const cache = forceFull ? {} : await loadFileCache(rt.orca)
+    const [existingCache, existingArchive] = await Promise.all([
+      loadFileCache(rt.orca),
+      loadEphemeralArchive(rt.orca)
+    ])
     const localRes = await runLocalScan({
       machineId: rt.machineId,
       platform: process.platform,
       settings: settingsSnapshot,
-      cache,
+      cache: forceFull ? {} : existingCache,
+      previousCacheForArchive: forceFull ? existingCache : undefined,
+      ephemeralArchive: existingArchive,
       orca: rt.orca
     })
     if (rt.disposed || runGeneration !== rt.scanGeneration) {
@@ -839,6 +916,9 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
     rt.sources = localRes.sources
     rt.lastScanAt = localRes.lastScanAt
     await saveFileCache(rt.orca, localRes.updatedCache)
+    if (localRes.ephemeralArchiveChanged) {
+      await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive)
+    }
 
     if (settingsSnapshot.remotePeers.length > 0) {
       await pullAndMergeRemotePeers(rt, settingsSnapshot.remotePeers)

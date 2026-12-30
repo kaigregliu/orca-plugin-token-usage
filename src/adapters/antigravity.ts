@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {
   decodeAntigravityGenMetadata,
-  decodeAntigravityStepInfo
+  decodeAntigravityStepInfo,
+  decodeAntigravityUsageBytes
 } from '../protobuf.ts'
 import { SqliteBackendUnavailableError, withReadOnlySqlite } from '../sqlite.ts'
 import type {
@@ -168,21 +169,43 @@ export async function parseAntigravityConversationDb(options: {
   const records: UsageRecord[] = []
 
   await withReadOnlySqlite(options.dbPath, (db) => {
-    if (!db.hasTable('gen_metadata')) return
+    const hasGenMetadata = db.hasTable('gen_metadata')
+    const hasSteps = db.hasTable('steps')
+    if (!hasGenMetadata && !hasSteps) return
 
-    // Extract exact per-turn timestamps from steps.metadata field 9 (embedded usage + field 7 requestId)
+    // Extract exact per-turn timestamps and fallback usage payloads from steps.metadata field 9
     const tsByRequestId = new Map<string, number>()
     const tsByUsageFingerprint = new Map<string, number[]>()
     const orderedField9Timestamps: number[] = []
     const allStepTimestamps: number[] = []
+    const stepUsageCandidates: {
+      stepIdx: number
+      timestampMs: number | null
+      requestId?: string
+      usageFingerprint: string
+      usageBytes: Uint8Array
+    }[] = []
 
-    if (db.hasTable('steps')) {
+    if (hasSteps) {
       const srows = db.all<{ idx?: unknown; metadata?: unknown }>(
         'SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC'
       )
-      for (const sr of srows) {
+      for (let i = 0; i < srows.length; i++) {
+        const sr = srows[i]!
         if (!(sr.metadata instanceof Uint8Array)) continue
+        const stepIdx = typeof sr.idx === 'number' ? sr.idx : i
         const stepInfo = decodeAntigravityStepInfo(sr.metadata)
+
+        if (stepInfo.hasUsageField && stepInfo.usageBytes && stepInfo.usageFingerprint) {
+          stepUsageCandidates.push({
+            stepIdx,
+            timestampMs: stepInfo.timestampMs,
+            requestId: stepInfo.requestId,
+            usageFingerprint: stepInfo.usageFingerprint,
+            usageBytes: stepInfo.usageBytes
+          })
+        }
+
         if (stepInfo.timestampMs === null) continue
 
         allStepTimestamps.push(stepInfo.timestampMs)
@@ -200,12 +223,17 @@ export async function parseAntigravityConversationDb(options: {
       }
     }
 
-    const rows = db.all<{ idx?: unknown; data?: unknown }>(
-      'SELECT idx, data FROM gen_metadata ORDER BY idx ASC'
-    )
+    const rows = hasGenMetadata
+      ? db.all<{ idx?: unknown; data?: unknown }>(
+          'SELECT idx, data FROM gen_metadata ORDER BY idx ASC'
+        )
+      : []
 
     const fallbackTs = options.summary?.lastModifiedMs ?? options.fallbackTimestampMs
     const totalRows = rows.length
+    const seenRequestIds = new Set<string>()
+    const genFingerprintCounts = new Map<string, number>()
+    const modelNameByEnum = new Map<number, string>()
 
     for (let i = 0; i < totalRows; i++) {
       const row = rows[i]!
@@ -217,6 +245,19 @@ export async function parseAntigravityConversationDb(options: {
       if (!decoded) continue
       for (const w of decoded.warnings) {
         if (!warnings.includes(w)) warnings.push(w)
+      }
+
+      if (decoded.requestId) {
+        seenRequestIds.add(decoded.requestId)
+      }
+      if (decoded.usageFingerprint) {
+        genFingerprintCounts.set(
+          decoded.usageFingerprint,
+          (genFingerprintCounts.get(decoded.usageFingerprint) ?? 0) + 1
+        )
+      }
+      if (decoded.modelEnum !== undefined && decoded.modelName) {
+        modelNameByEnum.set(decoded.modelEnum, decoded.modelName)
       }
 
       // Priority 1: exact field-7 request ID match from steps.metadata field 9
@@ -271,6 +312,56 @@ export async function parseAntigravityConversationDb(options: {
         reasoningTokens: decoded.reasoningTokens,
         granularity: 'turn',
         dedupKey: `antigravity:${options.conversationId}:${idx}`
+      })
+    }
+
+    // Backfill turns present in steps.metadata field 9 whose requestId/usage was missing or null-decoded in gen_metadata
+    const seenFallbackFingerprints = new Set<string>()
+    for (const cand of stepUsageCandidates) {
+      if (cand.requestId) {
+        if (seenRequestIds.has(cand.requestId)) continue
+      } else {
+        const remainingGen = genFingerprintCounts.get(cand.usageFingerprint) ?? 0
+        if (remainingGen > 0) {
+          genFingerprintCounts.set(cand.usageFingerprint, remainingGen - 1)
+          continue
+        }
+        if (seenFallbackFingerprints.has(cand.usageFingerprint)) continue
+      }
+
+      const decoded = decodeAntigravityUsageBytes(cand.usageBytes, {
+        fallbackModelNameByEnum: modelNameByEnum
+      })
+      if (!decoded) continue
+      for (const w of decoded.warnings) {
+        if (!warnings.includes(w)) warnings.push(w)
+      }
+
+      if (cand.requestId) {
+        seenRequestIds.add(cand.requestId)
+      } else {
+        seenFallbackFingerprints.add(cand.usageFingerprint)
+      }
+
+      records.push({
+        provider: 'antigravity',
+        origin: options.origin,
+        machineId: options.machineId,
+        platform: options.platform,
+        env: options.env,
+        sessionId: options.conversationId,
+        parentSessionId: options.summary?.parentConversationId,
+        workspacePath: options.summary?.workspacePath,
+        projectName: inferProjectNameFromPath(options.summary?.workspacePath),
+        model: decoded.modelName,
+        timestampMs: cand.timestampMs ?? fallbackTs,
+        inputTokens: decoded.inputTokens,
+        cacheReadTokens: decoded.cacheReadTokens,
+        cacheWriteTokens: decoded.cacheWriteTokens,
+        outputTokens: decoded.outputTokens,
+        reasoningTokens: decoded.reasoningTokens,
+        granularity: 'turn',
+        dedupKey: `antigravity:${options.conversationId}:step:${cand.stepIdx}`
       })
     }
   })

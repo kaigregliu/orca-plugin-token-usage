@@ -1,10 +1,22 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { PLUGIN_VERSION, buildPeerUsageResponse } from '../aggregator.ts'
+import { antigravityAdapter } from '../adapters/antigravity.ts'
+import {
+  type EphemeralSessionArchive,
+  PLUGIN_VERSION,
+  buildPeerUsageResponse,
+  runLocalScan,
+  sanitizeEphemeralArchive
+} from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
 import { PEER_TOKEN_MISMATCH_ERROR } from '../peer-client.ts'
 import { PeerHttpServer } from '../peer-server.ts'
+import { encodeProtoBytesField, encodeProtoVarintField } from '../protobuf.ts'
 import { LOCAL_PROVIDER_IDS } from '../providers.ts'
-import type { AggregatedBucket } from '../types.ts'
+import type { AggregatedBucket, PluginSettingsState } from '../types.ts'
 import * as workerMain from '../worker.ts'
 
 const ALL_NEW_PROVIDERS_DISABLED_JSON = JSON.stringify(
@@ -706,5 +718,351 @@ describe('Token Usage Orca Worker integration', () => {
     const elapsedMs = Date.now() - startMs
     assert.ok(elapsedMs < 1500, `Expected deactivate() < 1500ms, got ${elapsedMs}ms`)
     assert.deepEqual(worker.refusals, [])
+  })
+
+  test('archives vanished Orca Antigravity ephemeral sessions across incremental scan and Full Rescan without double-counting on mirroring/reappearance', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-agy-archive-'))
+
+    const writeAgyConvDb = (dir: string, convId: string, inputTokens: number, cacheRead: number, tsSec: number) => {
+      const convDir = path.join(dir, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, `${convId}.db`)
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const usage = Buffer.concat([
+        encodeProtoVarintField(1, 1532),
+        encodeProtoVarintField(2, inputTokens),
+        encodeProtoVarintField(3, 500),
+        encodeProtoVarintField(5, cacheRead),
+        encodeProtoBytesField(7, `req-${convId}`),
+        encodeProtoVarintField(9, 100),
+        encodeProtoVarintField(10, 400)
+      ])
+      const f1 = Buffer.concat([
+        encodeProtoBytesField(4, usage),
+        encodeProtoBytesField(19, 'gemini-4-neon')
+      ])
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, encodeProtoBytesField(1, f1))
+      const tsMsg = Buffer.concat([encodeProtoVarintField(1, tsSec), encodeProtoVarintField(2, 0)])
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(
+        0,
+        Buffer.concat([encodeProtoBytesField(8, tsMsg), encodeProtoBytesField(9, usage)])
+      )
+      db.close()
+      return dbPath
+    }
+
+    const baseSettings: PluginSettingsState = {
+      machineAlias: 'Archive Test',
+      enableAntigravity: true,
+      enableCodex: false,
+      enableKimi: false,
+      enableClaude: false,
+      disabledProviders: [],
+      enableWslScan: false,
+      showCostEstimates: false,
+      showCostInStatusBar: false,
+      refreshIntervalSec: 300,
+      customPaths: [],
+      peerServerEnabled: false,
+      peerServerHost: '127.0.0.1',
+      peerServerPort: 17831,
+      remotePeers: []
+    }
+
+    try {
+      const orcaHashA = path.join(tmpRoot, 'agy-sessions', 'hashA')
+      const orcaHashB = path.join(tmpRoot, 'agy-sessions', 'hashB')
+      const extIdeRoot = path.join(tmpRoot, 'ext-ide')
+      const nowSec = Math.floor(Date.now() / 1000)
+
+      writeAgyConvDb(orcaHashA, 'conv-ephemeral-1', 10_000, 40_000, nowSec - 100)
+      writeAgyConvDb(orcaHashB, 'conv-ephemeral-2', 5_000, 20_000, nowSec - 50)
+      // Mirrored conversation exists in both Orca and external IDE
+      writeAgyConvDb(orcaHashA, 'conv-mirrored', 2_000, 8_000, nowSec - 30)
+      writeAgyConvDb(extIdeRoot, 'conv-mirrored', 2_000, 8_000, nowSec - 30)
+
+      const makeSources = () => [
+        {
+          id: 'ag:orca:a',
+          provider: 'antigravity' as const,
+          path: orcaHashA,
+          label: 'Orca AGY A',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(orcaHashA)
+        },
+        {
+          id: 'ag:orca:b',
+          provider: 'antigravity' as const,
+          path: orcaHashB,
+          label: 'Orca AGY B',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(orcaHashB)
+        },
+        {
+          id: 'ag:ext:ide',
+          provider: 'antigravity' as const,
+          path: extIdeRoot,
+          label: 'Antigravity IDE',
+          origin: 'external' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(extIdeRoot)
+        }
+      ]
+
+      const sumTokens = (buckets: AggregatedBucket[]) =>
+        buckets.reduce(
+          (s, b) =>
+            s + b.inputTokens + b.cacheReadTokens + b.cacheWriteTokens + b.outputTokens + b.reasoningTokens,
+          0
+        )
+
+      // 1. Initial scan: all 3 sessions live (50.5K + 25.5K + 10.5K = 86,500)
+      const scan1 = await runLocalScan({
+        machineId: 'm-arch',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths: makeSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(scan1.buckets), 86_500)
+      assert.deepEqual(scan1.updatedEphemeralArchive, {})
+      assert.equal(scan1.ephemeralArchiveChanged, false)
+
+      // 2. Orca cleans up worktree hashA (deleting conv-ephemeral-1 & Orca copy of conv-mirrored)
+      fs.rmSync(orcaHashA, { recursive: true, force: true })
+
+      const scan2 = await runLocalScan({
+        machineId: 'm-arch',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: scan1.updatedCache,
+        ephemeralArchive: scan1.updatedEphemeralArchive,
+        discoveredPaths: makeSources(),
+        adapters: [antigravityAdapter]
+      })
+      // conv-ephemeral-1 is archived and retained; conv-mirrored still exists in extIdeRoot -> zero double-count!
+      assert.equal(sumTokens(scan2.buckets), 86_500)
+      assert.equal(scan2.ephemeralArchiveChanged, true)
+      assert.ok(scan2.updatedEphemeralArchive['conv-ephemeral-1'])
+      assert.equal(scan2.updatedEphemeralArchive['conv-mirrored'], undefined)
+      assertStrictJson(scan2.updatedEphemeralArchive, 'ephemeralArchive.scan2')
+
+      // 3. Delete hashB right before Full Rescan (cache: {}, previousCacheForArchive: scan2.updatedCache)
+      fs.rmSync(orcaHashB, { recursive: true, force: true })
+      const fullRescan = await runLocalScan({
+        machineId: 'm-arch',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        previousCacheForArchive: scan2.updatedCache,
+        ephemeralArchive: scan2.updatedEphemeralArchive,
+        discoveredPaths: makeSources(),
+        adapters: [antigravityAdapter]
+      })
+      // Both archived sessions (conv-ephemeral-1 and newly vanished conv-ephemeral-2) survive Full Rescan!
+      assert.equal(sumTokens(fullRescan.buckets), 86_500)
+      assert.ok(fullRescan.updatedEphemeralArchive['conv-ephemeral-1'])
+      assert.ok(fullRescan.updatedEphemeralArchive['conv-ephemeral-2'])
+
+      // 4. Temporarily disabling Antigravity hides archived tokens without wiping archive; re-enabling restores them
+      const disabledScan = await runLocalScan({
+        machineId: 'm-arch',
+        platform: process.platform,
+        settings: { ...baseSettings, enableAntigravity: false },
+        cache: fullRescan.updatedCache,
+        ephemeralArchive: fullRescan.updatedEphemeralArchive,
+        discoveredPaths: makeSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(disabledScan.buckets), 0)
+      assert.ok(disabledScan.updatedEphemeralArchive['conv-ephemeral-1'])
+      assert.ok(disabledScan.updatedEphemeralArchive['conv-ephemeral-2'])
+
+      // 5. Reappearing DB on disk supersedes archive with zero double-counting
+      writeAgyConvDb(orcaHashA, 'conv-ephemeral-1', 12_000, 40_000, nowSec - 10)
+      const reappearedScan = await runLocalScan({
+        machineId: 'm-arch',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: fullRescan.updatedCache,
+        ephemeralArchive: disabledScan.updatedEphemeralArchive,
+        discoveredPaths: makeSources(),
+        adapters: [antigravityAdapter]
+      })
+      // Live conv-ephemeral-1 grew by +2,000 -> total 88,500 (not 88,500 + 50,500!)
+      assert.equal(sumTokens(reappearedScan.buckets), 88_500)
+      assert.equal(reappearedScan.updatedEphemeralArchive['conv-ephemeral-1'], undefined)
+      assert.ok(reappearedScan.updatedEphemeralArchive['conv-ephemeral-2'])
+
+      // 6. Bounded eviction keeps newest sessions and malformed archive entries degrade cleanly
+      const dirtyArchive = JSON.parse(
+        JSON.stringify({
+          __proto__: { archivedAt: 1, buckets: [] },
+          constructor: { archivedAt: 1, buckets: [] },
+          corrupt: 'not-an-object',
+          emptyBuckets: { archivedAt: 1, buckets: [] },
+          oldSess: {
+            archivedAt: 1000,
+            buckets: [
+              {
+                day: '2026-12-01',
+                hour: 1,
+                provider: 'antigravity',
+                model: 'gemini-4-neon',
+                origin: 'orca',
+                env: 'native',
+                isSubagent: false,
+                projectName: 'old-proj',
+                granularity: 'turn',
+                inputTokens: 100,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 10,
+                reasoningTokens: 0,
+                turns: 1,
+                sessionIds: ['oldSess'],
+                firstTimestampMs: 1_796_086_800_000,
+                lastTimestampMs: 1_796_086_800_000
+              }
+            ]
+          },
+          newSess: {
+            archivedAt: 2000,
+            buckets: [
+              {
+                day: '2026-12-30',
+                hour: 1,
+                provider: 'antigravity',
+                model: 'gemini-4-neon',
+                origin: 'orca',
+                env: 'native',
+                isSubagent: false,
+                projectName: 'new-proj',
+                granularity: 'turn',
+                inputTokens: 200,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                outputTokens: 20,
+                reasoningTokens: 0,
+                turns: 1,
+                sessionIds: ['newSess'],
+                firstTimestampMs: 1_798_592_400_000,
+                lastTimestampMs: 1_798_592_400_000
+              }
+            ]
+          }
+        })
+      ) as EphemeralSessionArchive
+      const sanitizedCapped = sanitizeEphemeralArchive(dirtyArchive, 1)
+      assertStrictJson(sanitizedCapped, 'ephemeralArchive.sanitizedCapped')
+      assert.deepEqual(Object.keys(sanitizedCapped), ['newSess'])
+
+      // 7. Storage round-trip via worker loadEphemeralArchive / saveEphemeralArchive with strict JSON
+      const mem = new Map<string, unknown>()
+      const fakeOrca = {
+        storage: {
+          async get(k: string) {
+            return (mem.get(k) ?? null) as never
+          },
+          async set(k: string, v: unknown) {
+            assertStrictJson(v, `ephemeralArchive.storage.set(${k})`)
+            mem.set(k, v)
+          },
+          async delete(k: string) {
+            mem.delete(k)
+          }
+        },
+        log() {}
+      }
+      await workerMain.saveEphemeralArchive(fakeOrca as never, fullRescan.updatedEphemeralArchive)
+      const roundTripped = await workerMain.loadEphemeralArchive(fakeOrca as never)
+      assert.ok(roundTripped['conv-ephemeral-1'])
+      assert.ok(roundTripped['conv-ephemeral-2'])
+      assert.equal(sumTokens(roundTripped['conv-ephemeral-1']!.buckets), 50_500)
+      assert.equal(sumTokens(roundTripped['conv-ephemeral-2']!.buckets), 25_500)
+
+      // 8. End-to-end mountWorker test: Orca deletes agy-sessions/<hash> -> survives incremental & Full Rescan!
+      const envBackup = {
+        ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
+        HOME: process.env.HOME,
+        USERPROFILE: process.env.USERPROFILE,
+        APPDATA: process.env.APPDATA
+      }
+      const isolatedHome = path.join(tmpRoot, 'e2e-home')
+      const isolatedUserData = path.join(tmpRoot, 'e2e-orca-data')
+      const e2eHashDir = path.join(isolatedUserData, 'agy-sessions', 'deadbeef12345678')
+      fs.mkdirSync(isolatedHome, { recursive: true })
+      writeAgyConvDb(e2eHashDir, 'conv-e2e-worker-1', 15_000, 30_000, nowSec - 5)
+
+      process.env.ORCA_USER_DATA_PATH = isolatedUserData
+      process.env.HOME = isolatedHome
+      process.env.USERPROFILE = isolatedHome
+      process.env.APPDATA = path.join(isolatedHome, 'AppData', 'Roaming')
+
+      const e2eHost = mockHost({
+        settings: {
+          machineAlias: 'E2E Archive Rig',
+          enableAntigravity: true,
+          enableCodex: false,
+          enableKimi: false,
+          enableClaude: false,
+          disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 3600,
+          customPathsJson: '[]',
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeersJson: '[]'
+        },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'agent.listSessions': { sessions: [], truncated: false }
+        }
+      })
+      const e2eWorker = await mountWorker(workerMain, { host: e2eHost })
+      try {
+        const snapLive = await e2eWorker.request('usage.getDashboard', { range: 'all' })
+        assertStrictJson(snapLive, 'e2eArchive.snapLive')
+        assert.equal(snapLive.kpis.totalTokens, 45_500)
+
+        // Simulate Orca deleting agy-sessions/<hash> when worker worktree is cleaned up
+        fs.rmSync(e2eHashDir, { recursive: true, force: true })
+
+        const snapAfterDelete = await e2eWorker.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assertStrictJson(snapAfterDelete, 'e2eArchive.snapAfterDelete')
+        assert.equal(snapAfterDelete.kpis.totalTokens, 45_500)
+
+        const snapAfterFullRescan = await e2eWorker.request('usage.refresh', {
+          forceFull: true,
+          query: { range: 'all' }
+        })
+        assertStrictJson(snapAfterFullRescan, 'e2eArchive.snapAfterFullRescan')
+        assert.equal(snapAfterFullRescan.kpis.totalTokens, 45_500)
+        assert.deepEqual(e2eWorker.refusals, [])
+      } finally {
+        await e2eWorker.deactivate()
+        for (const [k, v] of Object.entries(envBackup)) {
+          if (v === undefined) delete process.env[k]
+          else process.env[k] = v
+        }
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 })

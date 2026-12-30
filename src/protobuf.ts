@@ -23,6 +23,7 @@ export interface DecodedAntigravityStepInfo {
   timestampMs: number | null
   requestId?: string
   usageFingerprint?: string
+  usageBytes?: Uint8Array
   hasUsageField: boolean
 }
 
@@ -167,6 +168,7 @@ export function decodeAntigravityStepInfo(bytes: Uint8Array): DecodedAntigravity
       timestampMs,
       requestId: extractUsageRequestId(f9.bytes),
       usageFingerprint: toBase64(f9.bytes),
+      usageBytes: f9.bytes,
       hasUsageField: true
     }
   }
@@ -174,41 +176,15 @@ export function decodeAntigravityStepInfo(bytes: Uint8Array): DecodedAntigravity
   return { timestampMs, hasUsageField: false }
 }
 
-export function decodeAntigravityGenMetadata(
-  raw: Uint8Array
+export function decodeAntigravityUsageBytes(
+  usageBytes: Uint8Array,
+  options: {
+    explicitModelName?: string
+    fallbackModelNameByEnum?: ReadonlyMap<number, string>
+    initialWarnings?: string[]
+  } = {}
 ): DecodedAntigravityUsage | null {
-  const warnings: string[] = []
-  const top = decodeProtobufFields(raw)
-  if (top.truncated) {
-    warnings.push('Antigravity gen_metadata protobuf top-level message was truncated')
-  }
-
-  const f1 = top.fields.find((f) => f.fieldNumber === 1 && f.wireType === 2 && f.bytes)
-  if (!f1?.bytes) {
-    return null
-  }
-
-  const inner = decodeProtobufFields(f1.bytes)
-  if (inner.truncated) {
-    warnings.push('Antigravity gen_metadata field 1 message was truncated')
-  }
-
-  let modelName = ''
-  let usageBytes: Uint8Array | undefined
-
-  for (const field of inner.fields) {
-    if (field.fieldNumber === 19 && field.wireType === 2 && field.bytes) {
-      const candidate = decodeUtf8(field.bytes).trim()
-      if (candidate) modelName = candidate
-    } else if (field.fieldNumber === 4 && field.wireType === 2 && field.bytes) {
-      usageBytes = field.bytes
-    }
-  }
-
-  if (!usageBytes) {
-    return null
-  }
-
+  const warnings = options.initialWarnings ? [...options.initialWarnings] : []
   const usage = decodeProtobufFields(usageBytes)
   if (usage.truncated) {
     warnings.push('Antigravity usage protobuf message (field 1.4) was truncated')
@@ -306,8 +282,11 @@ export function decodeAntigravityGenMetadata(
     return null
   }
 
+  let modelName = options.explicitModelName?.trim() || ''
   if (!modelName) {
-    if (modelEnum !== undefined && KNOWN_MODEL_ENUMS[modelEnum]) {
+    if (modelEnum !== undefined && options.fallbackModelNameByEnum?.has(modelEnum)) {
+      modelName = options.fallbackModelNameByEnum.get(modelEnum)!
+    } else if (modelEnum !== undefined && KNOWN_MODEL_ENUMS[modelEnum]) {
       modelName = KNOWN_MODEL_ENUMS[modelEnum]!
     } else if (modelEnum !== undefined) {
       modelName = `antigravity-model-${modelEnum}`
@@ -329,6 +308,47 @@ export function decodeAntigravityGenMetadata(
     totalOutputReported: totalOutput,
     warnings
   }
+}
+
+export function decodeAntigravityGenMetadata(
+  raw: Uint8Array
+): DecodedAntigravityUsage | null {
+  const warnings: string[] = []
+  const top = decodeProtobufFields(raw)
+  if (top.truncated) {
+    warnings.push('Antigravity gen_metadata protobuf top-level message was truncated')
+  }
+
+  const f1 = top.fields.find((f) => f.fieldNumber === 1 && f.wireType === 2 && f.bytes)
+  if (!f1?.bytes) {
+    return null
+  }
+
+  const inner = decodeProtobufFields(f1.bytes)
+  if (inner.truncated) {
+    warnings.push('Antigravity gen_metadata field 1 message was truncated')
+  }
+
+  let modelName = ''
+  let usageBytes: Uint8Array | undefined
+
+  for (const field of inner.fields) {
+    if (field.fieldNumber === 19 && field.wireType === 2 && field.bytes) {
+      const candidate = decodeUtf8(field.bytes).trim()
+      if (candidate) modelName = candidate
+    } else if (field.fieldNumber === 4 && field.wireType === 2 && field.bytes) {
+      usageBytes = field.bytes
+    }
+  }
+
+  if (!usageBytes) {
+    return null
+  }
+
+  return decodeAntigravityUsageBytes(usageBytes, {
+    explicitModelName: modelName,
+    initialWarnings: warnings
+  })
 }
 
 export function encodeVarint(value: number | bigint): Uint8Array {
