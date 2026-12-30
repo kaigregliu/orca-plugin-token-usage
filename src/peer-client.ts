@@ -133,6 +133,20 @@ function isFiniteNonNeg(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0
 }
 
+function isValidIsoCalendarDate(val: unknown): val is string {
+  if (typeof val !== 'string' || !DAY_RE.test(val)) return false
+  const year = Number(val.slice(0, 4))
+  const month = Number(val.slice(5, 7))
+  const day = Number(val.slice(8, 10))
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false
+  const parsed = new Date(Date.UTC(year, month - 1, day))
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  )
+}
+
 function summarizeValueForError(val: unknown): string {
   if (typeof val === 'string') {
     const clipped = val.length > 40 ? `${val.slice(0, 40)}…` : val
@@ -145,14 +159,14 @@ function summarizeValueForError(val: unknown): string {
 
 export function validateRemoteBucketWithReason(
   raw: unknown
-): { ok: true; bucket: AggregatedBucket } | { ok: false; error: string } {
+): { ok: true; bucket: AggregatedBucket } | { ok: false; field?: string; error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'must be a plain object' }
   }
   const o = raw as Record<string, unknown>
 
-  if (typeof o.day !== 'string' || !DAY_RE.test(o.day)) {
-    return { ok: false, error: `day is invalid (${summarizeValueForError(o.day)})` }
+  if (!isValidIsoCalendarDate(o.day)) {
+    return { ok: false, field: 'day', error: `is invalid (${summarizeValueForError(o.day)})` }
   }
   if (
     typeof o.hour !== 'number' ||
@@ -160,25 +174,72 @@ export function validateRemoteBucketWithReason(
     o.hour < 0 ||
     o.hour > 23
   ) {
-    return { ok: false, error: 'hour must be an integer between 0 and 23' }
+    return { ok: false, field: 'hour', error: 'must be an integer between 0 and 23' }
   }
   if (!isValidRemoteProviderId(o.provider)) {
-    return { ok: false, error: `provider is invalid (${summarizeValueForError(o.provider)})` }
+    return {
+      ok: false,
+      field: 'provider',
+      error: `is invalid (${summarizeValueForError(o.provider)})`
+    }
   }
   if (typeof o.origin !== 'string' || !VALID_ORIGINS.has(o.origin as UsageOrigin)) {
-    return { ok: false, error: `origin is invalid (${summarizeValueForError(o.origin)})` }
+    return {
+      ok: false,
+      field: 'origin',
+      error: `is invalid (${summarizeValueForError(o.origin)})`
+    }
   }
   if (typeof o.model !== 'string' || !o.model.trim()) {
-    return { ok: false, error: 'model must be a non-empty string' }
+    return { ok: false, field: 'model', error: 'must be a non-empty string' }
+  }
+  if (o.isSubagent !== undefined && typeof o.isSubagent !== 'boolean') {
+    return {
+      ok: false,
+      field: 'isSubagent',
+      error: `must be a boolean (${summarizeValueForError(o.isSubagent)})`
+    }
+  }
+  if (o.env !== undefined && typeof o.env !== 'string') {
+    return {
+      ok: false,
+      field: 'env',
+      error: `must be a string (${summarizeValueForError(o.env)})`
+    }
+  }
+  if (o.projectName !== undefined && typeof o.projectName !== 'string') {
+    return {
+      ok: false,
+      field: 'projectName',
+      error: `must be a string (${summarizeValueForError(o.projectName)})`
+    }
+  }
+  if (o.branch !== undefined && typeof o.branch !== 'string') {
+    return {
+      ok: false,
+      field: 'branch',
+      error: `must be a string (${summarizeValueForError(o.branch)})`
+    }
+  }
+  if (
+    o.granularity !== undefined &&
+    (typeof o.granularity !== 'string' ||
+      !VALID_GRANULARITIES.has(o.granularity as UsageGranularity))
+  ) {
+    return {
+      ok: false,
+      field: 'granularity',
+      error: `is invalid (${summarizeValueForError(o.granularity)})`
+    }
   }
   if (!Array.isArray(o.sessionIds)) {
-    return { ok: false, error: 'sessionIds must be an array' }
+    return { ok: false, field: 'sessionIds', error: 'must be an array' }
   }
   const sessionIds = o.sessionIds.filter(
     (s): s is string => typeof s === 'string' && s.trim().length > 0
   )
   if (sessionIds.length !== o.sessionIds.length) {
-    return { ok: false, error: 'sessionIds must contain only non-empty strings' }
+    return { ok: false, field: 'sessionIds', error: 'must contain only non-empty strings' }
   }
 
   const numericFields = [
@@ -193,7 +254,17 @@ export function validateRemoteBucketWithReason(
   ] as const
   for (const field of numericFields) {
     if (!isFiniteNonNeg(o[field])) {
-      return { ok: false, error: `${field} must be a non-negative finite number` }
+      return { ok: false, field, error: 'must be a non-negative finite number' }
+    }
+  }
+
+  const rawFirstTs = o.firstTimestampMs as number
+  const rawLastTs = o.lastTimestampMs as number
+  if (rawLastTs < rawFirstTs) {
+    return {
+      ok: false,
+      field: 'lastTimestampMs',
+      error: `(${rawLastTs}) must be >= firstTimestampMs (${rawFirstTs})`
     }
   }
 
@@ -215,7 +286,7 @@ export function validateRemoteBucketWithReason(
       model: o.model.trim(),
       origin: o.origin as UsageOrigin,
       env: typeof o.env === 'string' && o.env.trim() ? o.env.trim() : 'native',
-      isSubagent: Boolean(o.isSubagent),
+      isSubagent: o.isSubagent ?? false,
       projectName:
         typeof o.projectName === 'string' && o.projectName.trim()
           ? o.projectName.trim()
@@ -229,8 +300,8 @@ export function validateRemoteBucketWithReason(
       reasoningTokens: Math.floor(o.reasoningTokens as number),
       turns: Math.floor(o.turns as number),
       sessionIds,
-      firstTimestampMs: Math.floor(o.firstTimestampMs as number),
-      lastTimestampMs: Math.floor(o.lastTimestampMs as number)
+      firstTimestampMs: Math.floor(rawFirstTs),
+      lastTimestampMs: Math.floor(rawLastTs)
     }
   }
 }
@@ -256,6 +327,21 @@ export function validatePeerUsageResponseDetailed(
   if (typeof o.platform !== 'string') {
     return { ok: false, error: 'platform must be a string' }
   }
+  if (o.range !== undefined) {
+    if (!o.range || typeof o.range !== 'object' || Array.isArray(o.range)) {
+      return { ok: false, error: 'range must be a plain object' }
+    }
+    const r = o.range as Record<string, unknown>
+    if (!isFiniteNonNeg(r.from)) {
+      return { ok: false, error: 'range.from must be a non-negative finite number' }
+    }
+    if (!isFiniteNonNeg(r.to)) {
+      return { ok: false, error: 'range.to must be a non-negative finite number' }
+    }
+    if (r.to < r.from) {
+      return { ok: false, error: `range.to (${r.to}) must be >= range.from (${r.from})` }
+    }
+  }
   if (!Array.isArray(o.buckets)) {
     return { ok: false, error: 'buckets must be an array' }
   }
@@ -265,7 +351,10 @@ export function validatePeerUsageResponseDetailed(
     const bucketRes = validateRemoteBucketWithReason(o.buckets[i])
     if (!bucketRes.ok) {
       // Reject payloads containing malformed buckets rather than silently poisoning KPIs or crashing
-      return { ok: false, error: `bucket[${i}].${bucketRes.error}` }
+      const detail = bucketRes.field
+        ? `bucket[${i}].${bucketRes.field} ${bucketRes.error}`
+        : `bucket[${i}] ${bucketRes.error}`
+      return { ok: false, error: detail }
     }
     sanitizedBuckets.push(bucketRes.bucket)
   }

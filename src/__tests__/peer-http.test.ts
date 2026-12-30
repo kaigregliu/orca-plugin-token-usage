@@ -652,4 +652,93 @@ describe('Peer HTTP server & client', () => {
       await new Promise<void>((resolve) => badServer.close(() => resolve()))
     }
   })
+
+  test('strictly rejects impossible calendar dates, reversed timestamps, and non-boolean isSubagent with indexed field paths (P2-7)', () => {
+    const baseBucket = {
+      day: '2026-12-30',
+      hour: 10,
+      provider: 'codex',
+      origin: 'orca',
+      model: 'gpt-5',
+      isSubagent: false,
+      sessionIds: ['s1'],
+      inputTokens: 100,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      turns: 1,
+      firstTimestampMs: 1_798_624_800_000,
+      lastTimestampMs: 1_798_624_900_000
+    }
+
+    const wrap = (buckets: unknown[], extra: Record<string, unknown> = {}) => ({
+      machineId: 'peer-strict',
+      alias: 'Strict Peer',
+      platform: 'darwin',
+      buckets,
+      ...extra
+    })
+
+    // Valid baseline (and leap-year date) passes
+    const validRes = validatePeerUsageResponseDetailed(
+      wrap([baseBucket, { ...baseBucket, day: '2024-02-29', isSubagent: true }])
+    )
+    assert.equal(validRes.ok, true)
+
+    // Impossible date 2026-99-99
+    const badDate1 = validatePeerUsageResponseDetailed(
+      wrap([baseBucket, { ...baseBucket, day: '2026-99-99' }])
+    )
+    assert.equal(badDate1.ok, false)
+    if (!badDate1.ok) {
+      assert.ok(badDate1.error.includes('bucket[1].day'))
+      assert.ok(badDate1.error.includes('2026-99-99'))
+    }
+
+    // Invalid calendar date 2026-02-30 (and non-leap 2026-02-29)
+    for (const badDay of ['2026-02-30', '2026-02-29', '2026-04-31', '2026-00-10']) {
+      const res = validatePeerUsageResponseDetailed(wrap([{ ...baseBucket, day: badDay }]))
+      assert.equal(res.ok, false, `Expected ${badDay} to be rejected`)
+      if (!res.ok) {
+        assert.ok(res.error.includes('bucket[0].day'))
+      }
+    }
+
+    // Reversed timestamps (lastTimestampMs < firstTimestampMs)
+    const reversedTs = validatePeerUsageResponseDetailed(
+      wrap([{ ...baseBucket, firstTimestampMs: 5000, lastTimestampMs: 4000 }])
+    )
+    assert.equal(reversedTs.ok, false)
+    if (!reversedTs.ok) {
+      assert.ok(reversedTs.error.includes('bucket[0].lastTimestampMs'))
+      assert.ok(reversedTs.error.includes('firstTimestampMs'))
+    }
+
+    // String "false" for isSubagent must NOT be coerced to true; must be rejected
+    const strFalse = validatePeerUsageResponseDetailed(
+      wrap([{ ...baseBucket, isSubagent: 'false' }])
+    )
+    assert.equal(strFalse.ok, false)
+    if (!strFalse.ok) {
+      assert.ok(strFalse.error.includes('bucket[0].isSubagent'))
+      assert.ok(strFalse.error.includes('boolean'))
+    }
+
+    // Numeric 0 / null for isSubagent also rejected
+    const numSub = validatePeerUsageResponseDetailed(wrap([{ ...baseBucket, isSubagent: 0 }]))
+    assert.equal(numSub.ok, false)
+    if (!numSub.ok) {
+      assert.ok(numSub.error.includes('bucket[0].isSubagent'))
+    }
+
+    // Reversed top-level range rejected
+    const reversedRange = validatePeerUsageResponseDetailed(
+      wrap([baseBucket], { range: { from: 9000, to: 1000 } })
+    )
+    assert.equal(reversedRange.ok, false)
+    if (!reversedRange.ok) {
+      assert.ok(reversedRange.error.includes('range.to'))
+    }
+  })
 })

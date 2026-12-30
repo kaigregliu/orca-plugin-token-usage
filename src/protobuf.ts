@@ -8,8 +8,10 @@ export interface ProtoField {
 export interface DecodedAntigravityUsage {
   modelEnum?: number
   modelName: string
+  hasExplicitModelName: boolean
   requestId?: string
   usageFingerprint: string
+  canonicalUsageKey: string
   inputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
@@ -176,6 +178,26 @@ export function decodeAntigravityStepInfo(bytes: Uint8Array): DecodedAntigravity
   return { timestampMs, hasUsageField: false }
 }
 
+export function buildCanonicalAntigravityUsageKey(usage: {
+  modelEnum?: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  totalOutputReported?: number
+}): string {
+  return [
+    usage.modelEnum ?? '',
+    usage.inputTokens,
+    usage.cacheReadTokens,
+    usage.cacheWriteTokens,
+    usage.outputTokens,
+    usage.reasoningTokens,
+    usage.totalOutputReported ?? ''
+  ].join('|')
+}
+
 export function decodeAntigravityUsageBytes(
   usageBytes: Uint8Array,
   options: {
@@ -282,7 +304,9 @@ export function decodeAntigravityUsageBytes(
     return null
   }
 
-  let modelName = options.explicitModelName?.trim() || ''
+  const explicitModelName = options.explicitModelName?.trim() || ''
+  const hasExplicitModelName = explicitModelName.length > 0
+  let modelName = explicitModelName
   if (!modelName) {
     if (modelEnum !== undefined && options.fallbackModelNameByEnum?.has(modelEnum)) {
       modelName = options.fallbackModelNameByEnum.get(modelEnum)!
@@ -298,8 +322,18 @@ export function decodeAntigravityUsageBytes(
   return {
     modelEnum,
     modelName,
+    hasExplicitModelName,
     requestId,
     usageFingerprint: toBase64(usageBytes),
+    canonicalUsageKey: buildCanonicalAntigravityUsageKey({
+      modelEnum,
+      inputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      outputTokens,
+      reasoningTokens,
+      totalOutputReported: totalOutput
+    }),
     inputTokens,
     cacheReadTokens,
     cacheWriteTokens,
@@ -311,7 +345,8 @@ export function decodeAntigravityUsageBytes(
 }
 
 export function decodeAntigravityGenMetadata(
-  raw: Uint8Array
+  raw: Uint8Array,
+  options: { fallbackModelNameByEnum?: ReadonlyMap<number, string> } = {}
 ): DecodedAntigravityUsage | null {
   const warnings: string[] = []
   const top = decodeProtobufFields(raw)
@@ -347,6 +382,7 @@ export function decodeAntigravityGenMetadata(
 
   return decodeAntigravityUsageBytes(usageBytes, {
     explicitModelName: modelName,
+    fallbackModelNameByEnum: options.fallbackModelNameByEnum,
     initialWarnings: warnings
   })
 }

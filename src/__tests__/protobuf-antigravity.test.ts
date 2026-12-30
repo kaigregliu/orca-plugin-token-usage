@@ -684,4 +684,218 @@ describe('Antigravity protobuf decoder & SQLite WAL adapter', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  test('pairs gen_metadata and steps.metadata field 9 one-to-one without collapsing identical ID-less turns or double-counting one-sided requestIds (P1-1)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-ag-pair-p1-'))
+    try {
+      const convDir = path.join(tmpRoot, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+
+      const day1Sec = 1_797_724_800 // 2026-12-20T00:00:00Z
+      const day2Sec = 1_797_811_200 // 2026-12-21T00:00:00Z
+      const day3Sec = 1_797_897_600 // 2026-12-22T00:00:00Z
+
+      // Fixture A: Two identical ID-less usage records on separate days in steps.metadata -> MUST total 200 (not 100)
+      const idlessIdenticalPath = path.join(convDir, 'conv-idless-two-days.db')
+      const dbA = new DatabaseSync(idlessIdenticalPath)
+      dbA.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      dbA.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const identicalUsage = buildUsageBytes({ modelEnum: 1532, uncachedInput: 100 })
+      dbA.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, buildStepMetaBlob(day1Sec, identicalUsage))
+      dbA.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, buildStepMetaBlob(day2Sec, identicalUsage))
+      dbA.close()
+
+      // Fixture B: Matched turn where requestId exists ONLY on steps.metadata (missing on gen_metadata) -> MUST total 100 (not 200)
+      const oneSidedReqIdPath = path.join(convDir, 'conv-onesided-reqid.db')
+      const dbB = new DatabaseSync(oneSidedReqIdPath)
+      dbB.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      dbB.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const genNoReqId = buildGenMetadataBlob({
+        modelEnum: 1532,
+        modelName: 'gemini-4-neon',
+        uncachedInput: 100
+      })
+      const stepWithReqId = buildUsageBytes({
+        modelEnum: 1532,
+        uncachedInput: 100,
+        requestId: 'req-step-only-side'
+      })
+      dbB.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, genNoReqId)
+      dbB.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, buildStepMetaBlob(day1Sec, stepWithReqId))
+      dbB.close()
+
+      // Fixture C: Mixed conversation with normal matched turn + one-sided match + genuine unmatched step fallback + 2 identical ID-less unmatched turns
+      const mixedPath = path.join(convDir, 'conv-mixed-pairing.db')
+      const dbC = new DatabaseSync(mixedPath)
+      dbC.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      dbC.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const uNormal = buildUsageBytes({ modelEnum: 1532, uncachedInput: 100, requestId: 'req-both' })
+      const uUnmatchedFallback = buildUsageBytes({ modelEnum: 1532, uncachedInput: 150, requestId: 'req-unmatched-step' })
+      dbC.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+        0,
+        Buffer.concat([
+          encodeProtoBytesField(1, Buffer.concat([encodeProtoBytesField(4, uNormal), encodeProtoBytesField(19, 'gemini-4-neon')]))
+        ])
+      )
+      // 1 gen row without requestId matching 1 of 2 identical ID-less steps -> 1 consumed, 1 preserved!
+      dbC.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, genNoReqId)
+      dbC.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, buildStepMetaBlob(day1Sec, uNormal))
+      dbC.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(1, buildStepMetaBlob(day1Sec + 60, identicalUsage))
+      dbC.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(2, buildStepMetaBlob(day2Sec, identicalUsage))
+      dbC.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(3, buildStepMetaBlob(day3Sec, uUnmatchedFallback))
+      dbC.close()
+
+      const res = await antigravityAdapter.scan({
+        machineId: 'm-pair',
+        platform: 'win32',
+        sources: [
+          {
+            id: 'ag:pair',
+            provider: 'antigravity',
+            path: tmpRoot,
+            label: 'AG',
+            origin: 'orca',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+
+      // Assert Fixture A: 2 distinct turns across 2 days -> total 200
+      const recsA = res.records.filter((r) => r.sessionId === 'conv-idless-two-days')
+      assert.equal(recsA.length, 2)
+      assert.equal(recsA.reduce((s, r) => s + r.inputTokens, 0), 200)
+      assert.deepEqual(
+        recsA.map((r) => new Date(r.timestampMs).toISOString().slice(0, 10)).sort(),
+        ['2026-12-20', '2026-12-21']
+      )
+
+      // Assert Fixture B: 1 matched turn -> total 100 (zero double-count), preserving step timestamp
+      const recsB = res.records.filter((r) => r.sessionId === 'conv-onesided-reqid')
+      assert.equal(recsB.length, 1)
+      assert.equal(recsB[0]!.inputTokens, 100)
+      assert.equal(new Date(recsB[0]!.timestampMs).toISOString().slice(0, 10), '2026-12-20')
+
+      // Assert Fixture C: normal(100) + matched ID-less(100) + preserved 2nd ID-less(100) + unmatched fallback(150) = 450 across 4 turns
+      const recsC = res.records.filter((r) => r.sessionId === 'conv-mixed-pairing')
+      assert.equal(recsC.length, 4)
+      assert.equal(recsC.reduce((s, r) => s + r.inputTokens, 0), 450)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('does not overwrite explicit field-19 model name with synthetic fallback for unnamed enum rows (P2-6)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-ag-model-p2-'))
+    try {
+      const convDir = path.join(tmpRoot, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, 'conv-model-learn.db')
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+
+      // Row 0: explicit field-19 'real-model' for unknown enum 9999
+      const g0 = buildGenMetadataBlob({
+        modelEnum: 9999,
+        modelName: 'real-model',
+        uncachedInput: 100,
+        requestId: 'req-m0'
+      })
+      // Row 1: later unnamed enum 9999 (no field 19) -> must NOT overwrite 'real-model' with 'antigravity-model-9999'
+      const g1 = buildGenMetadataBlob({
+        modelEnum: 9999,
+        uncachedInput: 200,
+        requestId: 'req-m1'
+      })
+      // Step-only fallback for enum 9999 -> must also resolve to 'real-model'
+      const s2 = buildUsageBytes({
+        modelEnum: 9999,
+        uncachedInput: 300,
+        requestId: 'req-m2'
+      })
+
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, g0)
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, g1)
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(0, buildStepMetaBlob(1_798_500_000, s2))
+      db.close()
+
+      const res = await antigravityAdapter.scan({
+        machineId: 'm-model',
+        platform: 'win32',
+        sources: [
+          {
+            id: 'ag:model',
+            provider: 'antigravity',
+            path: tmpRoot,
+            label: 'AG',
+            origin: 'orca',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+
+      assert.equal(res.records.length, 3)
+      for (const rec of res.records) {
+        assert.equal(rec.model, 'real-model')
+      }
+      assert.equal(res.records.reduce((s, r) => s + r.inputTokens, 0), 600)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('withReadOnlySqlite retries temp snapshot when writer checkpoints and unlinks WAL mid-copy (P2-5)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-sqlite-race-p2-'))
+    try {
+      const dbPath = path.join(tmpRoot, 'race-wal.db')
+      const writer = new DatabaseSync(dbPath)
+      writer.exec('PRAGMA journal_mode = WAL;')
+      writer.exec('PRAGMA wal_autocheckpoint = 0;')
+      writer.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);')
+      // Checkpoint schema creation so the table exists in main DB, then insert a committed row only in -wal
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+      writer.prepare('INSERT INTO t (id, v) VALUES (?, ?)').run(1, 'committed-before-close')
+      assert.equal(fs.existsSync(`${dbPath}-wal`), true)
+
+      let attempts = 0
+      let closed = false
+      let callbackCalls = 0
+      try {
+        const rows = await withReadOnlySqlite(
+          dbPath,
+          (reader) => {
+            callbackCalls++
+            return reader.all<{ id: number; v: string }>('SELECT id, v FROM t')
+          },
+          {
+            onAfterMainCopy: (attempt) => {
+              attempts++
+              if (attempt === 0 && !closed) {
+                closed = true
+                // Simulate the writer closing right after main-file copy: checkpoints WAL into dbPath and unlinks -wal!
+                writer.close()
+              }
+            }
+          }
+        )
+
+        assert.equal(callbackCalls, 1, 'Caller callback must still run exactly once')
+        assert.equal(attempts, 2, 'Snapshot copy must detect WAL unlink/checkpoint mid-copy and retry once')
+        assert.equal(rows.length, 1, 'Must return the 1 committed row, not 0 rows from pre-checkpoint main DB')
+        assert.equal(rows[0]!.v, 'committed-before-close')
+      } finally {
+        if (!closed) {
+          writer.close()
+        }
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

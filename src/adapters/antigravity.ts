@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  type DecodedAntigravityUsage,
   decodeAntigravityGenMetadata,
   decodeAntigravityStepInfo,
   decodeAntigravityUsageBytes
@@ -173,18 +174,70 @@ export async function parseAntigravityConversationDb(options: {
     const hasSteps = db.hasTable('steps')
     if (!hasGenMetadata && !hasSteps) return
 
-    // Extract exact per-turn timestamps and fallback usage payloads from steps.metadata field 9
-    const tsByRequestId = new Map<string, number>()
-    const tsByUsageFingerprint = new Map<string, number[]>()
+    interface ParsedGenTurn {
+      rowIdx: number
+      rowOrder: number
+      decoded: DecodedAntigravityUsage
+      modelName: string
+    }
+
+    interface ParsedStepTurn {
+      stepIdx: number
+      rowOrder: number
+      timestampMs: number | null
+      decoded: DecodedAntigravityUsage
+    }
+
+    const genRows = hasGenMetadata
+      ? db.all<{ idx?: unknown; data?: unknown }>(
+          'SELECT idx, data FROM gen_metadata ORDER BY idx ASC'
+        )
+      : []
+
+    // Pass 0a: decode gen_metadata rows and learn modelEnum -> modelName ONLY from explicit field-19 names
+    const modelNameByEnum = new Map<number, string>()
+    const genTurns: ParsedGenTurn[] = []
+
+    for (let i = 0; i < genRows.length; i++) {
+      const row = genRows[i]!
+      const rowIdx = typeof row.idx === 'number' ? row.idx : i
+      const data = row.data
+      if (!(data instanceof Uint8Array) || data.byteLength === 0) continue
+
+      const decoded = decodeAntigravityGenMetadata(data)
+      if (!decoded) continue
+      for (const w of decoded.warnings) {
+        if (!warnings.includes(w)) warnings.push(w)
+      }
+
+      if (decoded.modelEnum !== undefined && decoded.hasExplicitModelName) {
+        modelNameByEnum.set(decoded.modelEnum, decoded.modelName)
+      }
+
+      genTurns.push({
+        rowIdx,
+        rowOrder: i,
+        decoded,
+        modelName: decoded.modelName
+      })
+    }
+
+    // Pass 0b: resolve any unnamed gen_metadata rows using DB-learned explicit field-19 model names
+    for (const turn of genTurns) {
+      if (
+        !turn.decoded.hasExplicitModelName &&
+        turn.decoded.modelEnum !== undefined &&
+        modelNameByEnum.has(turn.decoded.modelEnum)
+      ) {
+        turn.modelName = modelNameByEnum.get(turn.decoded.modelEnum)!
+      }
+    }
+
+    // Extract per-turn timestamps and field-9 usage payloads from steps.metadata
     const orderedField9Timestamps: number[] = []
     const allStepTimestamps: number[] = []
-    const stepUsageCandidates: {
-      stepIdx: number
-      timestampMs: number | null
-      requestId?: string
-      usageFingerprint: string
-      usageBytes: Uint8Array
-    }[] = []
+    const stepTurns: ParsedStepTurn[] = []
+    const stepIndexByRequestId = new Map<string, number>()
 
     if (hasSteps) {
       const srows = db.all<{ idx?: unknown; metadata?: unknown }>(
@@ -196,99 +249,188 @@ export async function parseAntigravityConversationDb(options: {
         const stepIdx = typeof sr.idx === 'number' ? sr.idx : i
         const stepInfo = decodeAntigravityStepInfo(sr.metadata)
 
-        if (stepInfo.hasUsageField && stepInfo.usageBytes && stepInfo.usageFingerprint) {
-          stepUsageCandidates.push({
-            stepIdx,
-            timestampMs: stepInfo.timestampMs,
-            requestId: stepInfo.requestId,
-            usageFingerprint: stepInfo.usageFingerprint,
-            usageBytes: stepInfo.usageBytes
-          })
-        }
-
-        if (stepInfo.timestampMs === null) continue
-
-        allStepTimestamps.push(stepInfo.timestampMs)
-        if (stepInfo.hasUsageField) {
-          orderedField9Timestamps.push(stepInfo.timestampMs)
-          if (stepInfo.requestId && !tsByRequestId.has(stepInfo.requestId)) {
-            tsByRequestId.set(stepInfo.requestId, stepInfo.timestampMs)
-          }
-          if (stepInfo.usageFingerprint) {
-            const list = tsByUsageFingerprint.get(stepInfo.usageFingerprint)
-            if (list) list.push(stepInfo.timestampMs)
-            else tsByUsageFingerprint.set(stepInfo.usageFingerprint, [stepInfo.timestampMs])
+        if (stepInfo.timestampMs !== null) {
+          allStepTimestamps.push(stepInfo.timestampMs)
+          if (stepInfo.hasUsageField) {
+            orderedField9Timestamps.push(stepInfo.timestampMs)
           }
         }
+
+        if (!stepInfo.hasUsageField || !stepInfo.usageBytes) continue
+
+        const decoded = decodeAntigravityUsageBytes(stepInfo.usageBytes, {
+          fallbackModelNameByEnum: modelNameByEnum
+        })
+        if (!decoded) continue
+
+        // Deduplicate duplicate step rows that explicitly share the same non-empty requestId
+        if (decoded.requestId) {
+          const existingStepPos = stepIndexByRequestId.get(decoded.requestId)
+          if (existingStepPos !== undefined) {
+            const existingStep = stepTurns[existingStepPos]!
+            if (existingStep.timestampMs === null && stepInfo.timestampMs !== null) {
+              existingStep.timestampMs = stepInfo.timestampMs
+            }
+            continue
+          }
+          stepIndexByRequestId.set(decoded.requestId, stepTurns.length)
+        }
+
+        stepTurns.push({
+          stepIdx,
+          rowOrder: i,
+          timestampMs: stepInfo.timestampMs,
+          decoded
+        })
       }
     }
 
-    const rows = hasGenMetadata
-      ? db.all<{ idx?: unknown; data?: unknown }>(
-          'SELECT idx, data FROM gen_metadata ORDER BY idx ASC'
-        )
-      : []
+    // One-to-one multiset pairing between gen_metadata turns and steps.metadata field-9 turns
+    const genMatchedStep: (number | null)[] = new Array(genTurns.length).fill(null)
+    const stepMatchedGen: (number | null)[] = new Array(stepTurns.length).fill(null)
 
-    const fallbackTs = options.summary?.lastModifiedMs ?? options.fallbackTimestampMs
-    const totalRows = rows.length
-    const seenRequestIds = new Set<string>()
-    const genFingerprintCounts = new Map<string, number>()
-    const modelNameByEnum = new Map<number, string>()
+    // Pass 1: exact one-to-one matching by requestId when present on both sides
+    for (let g = 0; g < genTurns.length; g++) {
+      const reqId = genTurns[g]!.decoded.requestId
+      if (!reqId) continue
+      const s = stepIndexByRequestId.get(reqId)
+      if (s !== undefined && stepMatchedGen[s] === null) {
+        genMatchedStep[g] = s
+        stepMatchedGen[s] = g
+      }
+    }
 
-    for (let i = 0; i < totalRows; i++) {
-      const row = rows[i]!
-      const idx = typeof row.idx === 'number' ? row.idx : i
-      const data = row.data
-      if (!(data instanceof Uint8Array) || data.byteLength === 0) continue
+    // Pass 2: when at least one side lacks requestId, match one-to-one by canonical usage signature
+    // (excluding field 7 / requestId) constrained by anchor ordering and order/timestamp proximity
+    for (let g = 0; g < genTurns.length; g++) {
+      if (genMatchedStep[g] !== null) continue
+      const genTurn = genTurns[g]!
 
-      const decoded = decodeAntigravityGenMetadata(data)
-      if (!decoded) continue
-      for (const w of decoded.warnings) {
-        if (!warnings.includes(w)) warnings.push(w)
-      }
-
-      if (decoded.requestId) {
-        seenRequestIds.add(decoded.requestId)
-      }
-      if (decoded.usageFingerprint) {
-        genFingerprintCounts.set(
-          decoded.usageFingerprint,
-          (genFingerprintCounts.get(decoded.usageFingerprint) ?? 0) + 1
-        )
-      }
-      if (decoded.modelEnum !== undefined && decoded.modelName) {
-        modelNameByEnum.set(decoded.modelEnum, decoded.modelName)
-      }
-
-      // Priority 1: exact field-7 request ID match from steps.metadata field 9
-      let timestampMs: number | undefined
-      if (decoded.requestId) {
-        timestampMs = tsByRequestId.get(decoded.requestId)
-      }
-      // Priority 2: exact field-9 usage bytes match
-      if (timestampMs === undefined && decoded.usageFingerprint) {
-        const queue = tsByUsageFingerprint.get(decoded.usageFingerprint)
-        if (queue && queue.length > 0) {
-          timestampMs = queue.shift()
+      let gPrev: number | undefined
+      let sPrev: number | undefined
+      for (let prev = g - 1; prev >= 0; prev--) {
+        const matched = genMatchedStep[prev]
+        if (matched !== null && matched !== undefined) {
+          gPrev = prev
+          sPrev = matched
+          break
         }
       }
-      // Priority 3: ordered field-9 step timestamps
+
+      let gNext: number | undefined
+      let sNext: number | undefined
+      for (let next = g + 1; next < genTurns.length; next++) {
+        const matched = genMatchedStep[next]
+        if (matched !== null && matched !== undefined) {
+          gNext = next
+          sNext = matched
+          break
+        }
+      }
+
+      let minStepExclusive = -1
+      let maxStepExclusive = stepTurns.length
+      if (sPrev !== undefined && sNext !== undefined) {
+        if (sPrev < sNext) {
+          minStepExclusive = sPrev
+          maxStepExclusive = sNext
+        }
+      } else if (sPrev !== undefined) {
+        minStepExclusive = sPrev
+      } else if (sNext !== undefined) {
+        maxStepExclusive = sNext
+      }
+
+      let expectedS: number
+      let expectedTs: number | null = null
+      if (
+        gPrev !== undefined &&
+        gNext !== undefined &&
+        sPrev !== undefined &&
+        sNext !== undefined &&
+        sPrev < sNext
+      ) {
+        const ratio = (g - gPrev) / (gNext - gPrev)
+        expectedS = sPrev + ratio * (sNext - sPrev)
+        const prevTs = stepTurns[sPrev]!.timestampMs
+        const nextTs = stepTurns[sNext]!.timestampMs
+        if (prevTs !== null && nextTs !== null) {
+          expectedTs = prevTs + ratio * (nextTs - prevTs)
+        }
+      } else if (gPrev !== undefined && sPrev !== undefined) {
+        expectedS = sPrev + (g - gPrev)
+      } else if (gNext !== undefined && sNext !== undefined) {
+        expectedS = sNext - (gNext - g)
+      } else {
+        expectedS =
+          genTurns.length > 1
+            ? (g / (genTurns.length - 1)) * Math.max(0, stepTurns.length - 1)
+            : 0
+      }
+
+      let bestS = -1
+      let bestIndexDist = Infinity
+      let bestTsDist = Infinity
+
+      for (let s = minStepExclusive + 1; s < maxStepExclusive; s++) {
+        if (stepMatchedGen[s] !== null) continue
+        const stepTurn = stepTurns[s]!
+
+        // Never merge two turns that carry distinct non-empty requestIds
+        if (genTurn.decoded.requestId && stepTurn.decoded.requestId) continue
+        if (genTurn.decoded.canonicalUsageKey !== stepTurn.decoded.canonicalUsageKey) continue
+
+        const indexDist = Math.abs(s - expectedS)
+        const tsDist =
+          expectedTs !== null && stepTurn.timestampMs !== null
+            ? Math.abs(stepTurn.timestampMs - expectedTs)
+            : 0
+
+        if (
+          indexDist < bestIndexDist ||
+          (indexDist === bestIndexDist && tsDist < bestTsDist)
+        ) {
+          bestS = s
+          bestIndexDist = indexDist
+          bestTsDist = tsDist
+        }
+      }
+
+      if (bestS !== -1) {
+        genMatchedStep[g] = bestS
+        stepMatchedGen[bestS] = g
+      }
+    }
+
+    const fallbackTs = options.summary?.lastModifiedMs ?? options.fallbackTimestampMs
+    const totalGenRows = genRows.length
+
+    // Emit all gen_metadata turns using matched step timestamp or fallback timestamp
+    for (let g = 0; g < genTurns.length; g++) {
+      const turn = genTurns[g]!
+      const matchedStepIdx = genMatchedStep[g]
+      let timestampMs: number | undefined
+
+      if (matchedStepIdx !== null && matchedStepIdx !== undefined) {
+        const matchedTs = stepTurns[matchedStepIdx]!.timestampMs
+        if (matchedTs !== null) {
+          timestampMs = matchedTs
+        }
+      }
       if (timestampMs === undefined && orderedField9Timestamps.length > 0) {
-        const pos = Math.min(orderedField9Timestamps.length - 1, i)
+        const pos = Math.min(orderedField9Timestamps.length - 1, turn.rowOrder)
         timestampMs = orderedField9Timestamps[pos]
       }
-      // Priority 4: linear interpolation across all step timestamps only when field 9 is absent
       if (timestampMs === undefined && allStepTimestamps.length > 0) {
         const pos =
-          totalRows > 1
+          totalGenRows > 1
             ? Math.min(
                 allStepTimestamps.length - 1,
-                Math.floor((i / (totalRows - 1)) * (allStepTimestamps.length - 1))
+                Math.floor((turn.rowOrder / (totalGenRows - 1)) * (allStepTimestamps.length - 1))
               )
             : allStepTimestamps.length - 1
         timestampMs = allStepTimestamps[pos]
       }
-      // Priority 5: conversation summary last_modified_time or file mtime
       if (timestampMs === undefined) {
         timestampMs = fallbackTs
       }
@@ -303,45 +445,32 @@ export async function parseAntigravityConversationDb(options: {
         parentSessionId: options.summary?.parentConversationId,
         workspacePath: options.summary?.workspacePath,
         projectName: inferProjectNameFromPath(options.summary?.workspacePath),
-        model: decoded.modelName,
+        model: turn.modelName,
         timestampMs,
-        inputTokens: decoded.inputTokens,
-        cacheReadTokens: decoded.cacheReadTokens,
-        cacheWriteTokens: decoded.cacheWriteTokens,
-        outputTokens: decoded.outputTokens,
-        reasoningTokens: decoded.reasoningTokens,
+        inputTokens: turn.decoded.inputTokens,
+        cacheReadTokens: turn.decoded.cacheReadTokens,
+        cacheWriteTokens: turn.decoded.cacheWriteTokens,
+        outputTokens: turn.decoded.outputTokens,
+        reasoningTokens: turn.decoded.reasoningTokens,
         granularity: 'turn',
-        dedupKey: `antigravity:${options.conversationId}:${idx}`
+        dedupKey: `antigravity:${options.conversationId}:${turn.rowIdx}`
       })
     }
 
-    // Backfill turns present in steps.metadata field 9 whose requestId/usage was missing or null-decoded in gen_metadata
-    const seenFallbackFingerprints = new Set<string>()
-    for (const cand of stepUsageCandidates) {
-      if (cand.requestId) {
-        if (seenRequestIds.has(cand.requestId)) continue
-      } else {
-        const remainingGen = genFingerprintCounts.get(cand.usageFingerprint) ?? 0
-        if (remainingGen > 0) {
-          genFingerprintCounts.set(cand.usageFingerprint, remainingGen - 1)
-          continue
-        }
-        if (seenFallbackFingerprints.has(cand.usageFingerprint)) continue
-      }
-
-      const decoded = decodeAntigravityUsageBytes(cand.usageBytes, {
-        fallbackModelNameByEnum: modelNameByEnum
-      })
-      if (!decoded) continue
-      for (const w of decoded.warnings) {
+    // Pass 3: emit every distinct unmatched step turn without collapsing identical ID-less turns
+    const seenStepDedupKeys = new Set<string>()
+    for (let s = 0; s < stepTurns.length; s++) {
+      if (stepMatchedGen[s] !== null) continue
+      const stepTurn = stepTurns[s]!
+      for (const w of stepTurn.decoded.warnings) {
         if (!warnings.includes(w)) warnings.push(w)
       }
 
-      if (cand.requestId) {
-        seenRequestIds.add(cand.requestId)
-      } else {
-        seenFallbackFingerprints.add(cand.usageFingerprint)
+      let dedupKey = `antigravity:${options.conversationId}:step:${stepTurn.stepIdx}`
+      if (seenStepDedupKeys.has(dedupKey)) {
+        dedupKey = `${dedupKey}:${stepTurn.rowOrder}`
       }
+      seenStepDedupKeys.add(dedupKey)
 
       records.push({
         provider: 'antigravity',
@@ -353,15 +482,15 @@ export async function parseAntigravityConversationDb(options: {
         parentSessionId: options.summary?.parentConversationId,
         workspacePath: options.summary?.workspacePath,
         projectName: inferProjectNameFromPath(options.summary?.workspacePath),
-        model: decoded.modelName,
-        timestampMs: cand.timestampMs ?? fallbackTs,
-        inputTokens: decoded.inputTokens,
-        cacheReadTokens: decoded.cacheReadTokens,
-        cacheWriteTokens: decoded.cacheWriteTokens,
-        outputTokens: decoded.outputTokens,
-        reasoningTokens: decoded.reasoningTokens,
+        model: stepTurn.decoded.modelName,
+        timestampMs: stepTurn.timestampMs ?? fallbackTs,
+        inputTokens: stepTurn.decoded.inputTokens,
+        cacheReadTokens: stepTurn.decoded.cacheReadTokens,
+        cacheWriteTokens: stepTurn.decoded.cacheWriteTokens,
+        outputTokens: stepTurn.decoded.outputTokens,
+        reasoningTokens: stepTurn.decoded.reasoningTokens,
         granularity: 'turn',
-        dedupKey: `antigravity:${options.conversationId}:step:${cand.stepIdx}`
+        dedupKey
       })
     }
   })
@@ -411,6 +540,7 @@ export const antigravityAdapter: UsageAdapter = {
     const cachedBuckets: AggregatedBucket[] = []
     const updatedCacheEntries: Record<string, CachedFileEntry> = {}
     const activeFileKeys: string[] = []
+    const failedFileKeys: string[] = []
     const pathHealth: SourcePathHealth[] = []
     const warnings: string[] = []
     const seenSessionIds = new Set<string>()
@@ -594,6 +724,8 @@ export const antigravityAdapter: UsageAdapter = {
       if (sqliteUnavailable) {
         if (fileStatsMatch) {
           replayCached(cached!, conversationId)
+        } else {
+          failedFileKeys.push(cacheKey)
         }
         failedConvRoots.add(rootKey)
         continue
@@ -603,6 +735,8 @@ export const antigravityAdapter: UsageAdapter = {
       if (sqliteUnavailable) {
         if (fileStatsMatch) {
           replayCached(cached!, conversationId)
+        } else {
+          failedFileKeys.push(cacheKey)
         }
         failedConvRoots.add(rootKey)
         continue
@@ -652,6 +786,7 @@ export const antigravityAdapter: UsageAdapter = {
         }
       } catch (err) {
         failedConvRoots.add(rootKey)
+        failedFileKeys.push(cacheKey)
         if (err instanceof SqliteBackendUnavailableError) {
           if (!warnings.includes(err.message)) warnings.push(err.message)
           sqliteUnavailable = true
@@ -687,6 +822,7 @@ export const antigravityAdapter: UsageAdapter = {
       cachedBuckets,
       updatedCacheEntries,
       activeFileKeys,
+      failedFileKeys,
       pathHealth,
       fileCount,
       sessionCount: seenSessionIds.size,

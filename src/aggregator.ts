@@ -93,12 +93,44 @@ function archiveSessionLastActivityMs(entry: ArchivedEphemeralSession): number {
   return maxTs > 0 ? maxTs : entry.archivedAt
 }
 
-function archiveSessionTotalTokens(buckets: readonly AggregatedBucket[]): number {
-  let sum = 0
+interface SessionCoverage {
+  totalTokens: number
+  turns: number
+}
+
+function computeBucketsCoverage(buckets: readonly AggregatedBucket[]): SessionCoverage {
+  let totalTokens = 0
+  let turns = 0
   for (const b of buckets) {
-    sum += bucketTotalTokens(b)
+    totalTokens += bucketTotalTokens(b)
+    turns += b.turns
   }
-  return sum
+  return { totalTokens, turns }
+}
+
+function liveCoversArchived(live: SessionCoverage, archived: SessionCoverage): boolean {
+  return live.totalTokens >= archived.totalTokens && live.turns >= archived.turns
+}
+
+function isRicherCoverage(a: SessionCoverage, b: SessionCoverage): boolean {
+  return a.totalTokens > b.totalTokens || (a.totalTokens === b.totalTokens && a.turns > b.turns)
+}
+
+function counterMapToRecord(map: ReadonlyMap<string, number>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [key, value] of map.entries()) {
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      })
+    } else {
+      out[key] = value
+    }
+  }
+  return out
 }
 
 function sanitizeArchivedBucket(raw: unknown): AggregatedBucket | null {
@@ -301,10 +333,36 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   let antigravityScanEnabled = false
   const liveAntigravityFileKeys = new Set<string>()
   const liveAntigravitySessionIds = new Set<string>()
+  const liveAntigravityCoverage = new Map<string, SessionCoverage>()
   let antigravitySourceStatus: SourceStatus | null = null
+
+  const addLiveAntigravityCoverage = (bucket: AggregatedBucket): void => {
+    const tokens = bucketTotalTokens(bucket)
+    for (const sid of bucket.sessionIds) {
+      liveAntigravitySessionIds.add(sid)
+      const prev = liveAntigravityCoverage.get(sid)
+      if (prev) {
+        prev.totalTokens += tokens
+        prev.turns += bucket.turns
+      } else {
+        liveAntigravityCoverage.set(sid, { totalTokens: tokens, turns: bucket.turns })
+      }
+    }
+  }
 
   for (const item of adapterResults) {
     if (!item.enabled || !item.result) {
+      // Preserve prior cache entries (especially antigravity::orca::*) while a provider is disabled;
+      // display suppression happens strictly at aggregation/output time, never by destroying cache/archive.
+      const providerPrefix = `${item.adapter.provider}::`
+      for (const [key, entry] of Object.entries(archiveSourceCache)) {
+        if (
+          key.startsWith(providerPrefix) ||
+          (item.adapter.provider === 'antigravity' && key.startsWith('ag-sum::'))
+        ) {
+          nextCache[key] = entry
+        }
+      }
       sources.push({
         provider: item.adapter.provider,
         label: item.adapter.label,
@@ -333,23 +391,55 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       antigravityScanEnabled = true
     }
 
-    // Preserve unchanged cache entries that still exist, plus newly parsed ones
+    const freshBuckets = recordsToCompactBuckets(res.records, { splitBySession: true })
+    const combined = [...res.cachedBuckets, ...freshBuckets]
+    const parsedLiveSessionIds = new Set<string>()
+    for (const b of combined) {
+      for (const sid of b.sessionIds) {
+        parsedLiveSessionIds.add(sid)
+      }
+    }
+
+    const failedFileKeys = new Set(res.failedFileKeys ?? [])
+    const recoveredSessionIds = new Set<string>()
+
+    // Preserve unchanged cache entries that still exist, newly parsed ones,
+    // and prior cached entries for active files that failed/were unreadable (including on Full Rescan).
     for (const key of res.activeFileKeys) {
       if (isAntigravity) liveAntigravityFileKeys.add(key)
       if (res.updatedCacheEntries[key]) {
         nextCache[key] = res.updatedCacheEntries[key]!
       } else if (cache[key]) {
-        nextCache[key] = cache[key]!
+        const prevEntry = cache[key]!
+        nextCache[key] = prevEntry
+        if (failedFileKeys.has(key)) {
+          for (const b of prevEntry.buckets) {
+            if (b.sessionIds.some((sid) => parsedLiveSessionIds.has(sid))) continue
+            combined.push(b)
+            for (const sid of b.sessionIds) recoveredSessionIds.add(sid)
+          }
+        }
+      } else if (
+        (failedFileKeys.has(key) || isEphemeralAntigravityCacheKey(key)) &&
+        archiveSourceCache[key]
+      ) {
+        const prevEntry = archiveSourceCache[key]!
+        nextCache[key] = prevEntry
+        for (const b of prevEntry.buckets) {
+          if (b.sessionIds.some((sid) => parsedLiveSessionIds.has(sid))) continue
+          combined.push(b)
+          for (const sid of b.sessionIds) recoveredSessionIds.add(sid)
+        }
       }
     }
 
-    const freshBuckets = recordsToCompactBuckets(res.records, { splitBySession: true })
-    const combined = [...res.cachedBuckets, ...freshBuckets]
     for (const b of combined) {
       rawBuckets.push(b)
       for (const sid of b.sessionIds) {
         coveredSessionIds.add(sid)
-        if (isAntigravity) liveAntigravitySessionIds.add(sid)
+      }
+      if (isAntigravity) {
+        addLiveAntigravityCoverage(b)
       }
     }
 
@@ -359,7 +449,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       enabled: true,
       discoveredPaths: res.pathHealth,
       fileCount: res.fileCount,
-      sessionCount: res.sessionCount,
+      sessionCount: res.sessionCount + recoveredSessionIds.size,
       lastScanAt: now,
       warnings: res.warnings
     }
@@ -369,19 +459,61 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     sources.push(statusEntry)
   }
 
+  // If antigravity was disabled or omitted from adapter list, ensure any ephemeral Orca cache entries remain intact
+  if (!antigravityScanEnabled) {
+    for (const [key, entry] of Object.entries(archiveSourceCache)) {
+      if (isEphemeralAntigravityCacheKey(key) && !(key in nextCache)) {
+        nextCache[key] = entry
+      }
+    }
+  }
+
   // Enrich local buckets with Orca project names, branches, and 'orca' origin attribution
   const enrichedLocalBuckets = enrichBucketsWithOrca(rawBuckets, enrichment, platform)
 
   // Persistent read-only archive for vanished Orca Antigravity ephemeral session directories
   // (%APPDATA%/orca/agy-sessions/<hash>), which Orca deletes when workers/worktrees are cleaned up.
   const archivedAntigravityBuckets: AggregatedBucket[] = []
+  const supersededLiveAntigravitySessionIds = new Set<string>()
   if (antigravityScanEnabled) {
-    // 1. Live on-disk DBs (including mirrored or reappearing ones) always supersede archived entries
+    const sumLiveCoverageForSids = (sids: ReadonlySet<string>): SessionCoverage => {
+      let totalTokens = 0
+      let turns = 0
+      for (const sid of sids) {
+        const cov = liveAntigravityCoverage.get(sid)
+        if (cov) {
+          totalTokens += cov.totalTokens
+          turns += cov.turns
+        }
+      }
+      return { totalTokens, turns }
+    }
+
+    const collectEntrySids = (
+      archivedSid: string,
+      entry: ArchivedEphemeralSession
+    ): Set<string> => {
+      const sids = new Set<string>([archivedSid])
+      for (const b of entry.buckets) {
+        for (const sid of b.sessionIds) sids.add(sid)
+      }
+      return sids
+    }
+
+    // 1. Live on-disk DBs supersede archived entries ONLY when live strictly covers archived
+    //    (live totalTokens >= archived totalTokens && live turns >= archived turns).
+    //    A smaller reappearing mirror MUST NOT destroy a fuller archived snapshot.
     for (const [archivedSid, entry] of Object.entries(nextEphemeralArchive)) {
-      const overlapsLive =
-        liveAntigravitySessionIds.has(archivedSid) ||
-        entry.buckets.some((b) => b.sessionIds.some((sid) => liveAntigravitySessionIds.has(sid)))
-      if (overlapsLive) {
+      const entrySids = collectEntrySids(archivedSid, entry)
+      const overlappingLive = new Set<string>()
+      for (const sid of entrySids) {
+        if (liveAntigravitySessionIds.has(sid)) overlappingLive.add(sid)
+      }
+      if (overlappingLive.size === 0) continue
+
+      const archivedCov = computeBucketsCoverage(entry.buckets)
+      const liveCov = sumLiveCoverageForSids(overlappingLive)
+      if (liveCoversArchived(liveCov, archivedCov)) {
         delete nextEphemeralArchive[archivedSid]
         ephemeralArchiveChanged = true
       }
@@ -399,7 +531,6 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       for (const rawBucket of entry.buckets) {
         const clean = sanitizeArchivedBucket(rawBucket)
         if (!clean) continue
-        if (clean.sessionIds.some((sid) => liveAntigravitySessionIds.has(sid))) continue
         const primarySid = clean.sessionIds[0]!
         if (!primarySid || FORBIDDEN_ARCHIVE_KEYS.has(primarySid)) continue
         const list = fileBucketsBySession.get(primarySid)
@@ -408,10 +539,15 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       }
 
       for (const [sid, fileBuckets] of fileBucketsBySession.entries()) {
+        const fileCov = computeBucketsCoverage(fileBuckets)
+        const liveCov = liveAntigravityCoverage.get(sid)
+        if (liveCov && liveCoversArchived(liveCov, fileCov)) {
+          continue
+        }
         const existingVanished = vanishedBySession.get(sid)
         if (
           !existingVanished ||
-          archiveSessionTotalTokens(fileBuckets) > archiveSessionTotalTokens(existingVanished)
+          isRicherCoverage(fileCov, computeBucketsCoverage(existingVanished))
         ) {
           vanishedBySession.set(sid, fileBuckets)
         }
@@ -419,18 +555,21 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     }
 
     for (const [sid, vanishedBuckets] of vanishedBySession.entries()) {
-      if (liveAntigravitySessionIds.has(sid)) continue
       const enrichedVanished = mergeBuckets(
         enrichBucketsWithOrca(vanishedBuckets, enrichment, platform).map((b) => ({
           ...b,
           origin: 'orca' as const
         }))
       )
+      const vanishedCov = computeBucketsCoverage(enrichedVanished)
+      const liveCov = liveAntigravityCoverage.get(sid)
+      if (liveCov && liveCoversArchived(liveCov, vanishedCov)) {
+        continue
+      }
       const prevArchived = nextEphemeralArchive[sid]
       if (
         !prevArchived ||
-        archiveSessionTotalTokens(enrichedVanished) >
-          archiveSessionTotalTokens(prevArchived.buckets)
+        isRicherCoverage(vanishedCov, computeBucketsCoverage(prevArchived.buckets))
       ) {
         nextEphemeralArchive[sid] = {
           archivedAt: now,
@@ -447,26 +586,51 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       ephemeralArchiveChanged = true
     }
 
-    // 4. Include archived vanished Orca Antigravity buckets in scan output (deduped by sessionId)
-    const emittedArchivedSessions = new Set<string>()
+    // 4. Emit archived vanished Orca Antigravity buckets.
+    //    If a smaller live mirror shares sessionId with a fuller archived snapshot,
+    //    emit ONLY the fuller archived copy and suppress the smaller live copy (zero double-counting).
+    const emittedNonLiveArchivedSessions = new Set<string>()
     for (const [sid, entry] of Object.entries(nextEphemeralArchive)) {
-      if (liveAntigravitySessionIds.has(sid)) continue
-      const overlapsLive = entry.buckets.some((b) =>
-        b.sessionIds.some((id) => liveAntigravitySessionIds.has(id))
-      )
-      if (overlapsLive) continue
+      const entrySids = collectEntrySids(sid, entry)
+      const overlappingLive = new Set<string>()
+      for (const id of entrySids) {
+        if (liveAntigravitySessionIds.has(id)) overlappingLive.add(id)
+      }
+      if (overlappingLive.size > 0) {
+        const archivedCov = computeBucketsCoverage(entry.buckets)
+        const liveCov = sumLiveCoverageForSids(overlappingLive)
+        if (liveCoversArchived(liveCov, archivedCov)) {
+          continue
+        }
+        for (const liveSid of overlappingLive) {
+          supersededLiveAntigravitySessionIds.add(liveSid)
+        }
+      } else {
+        emittedNonLiveArchivedSessions.add(sid)
+      }
       const enrichedEntry = enrichBucketsWithOrca(entry.buckets, enrichment, platform)
       archivedAntigravityBuckets.push(...enrichedEntry)
-      emittedArchivedSessions.add(sid)
       coveredSessionIds.add(sid)
       for (const b of enrichedEntry) {
         for (const id of b.sessionIds) coveredSessionIds.add(id)
       }
     }
-    if (antigravitySourceStatus && emittedArchivedSessions.size > 0) {
-      antigravitySourceStatus.sessionCount += emittedArchivedSessions.size
+    if (antigravitySourceStatus && emittedNonLiveArchivedSessions.size > 0) {
+      antigravitySourceStatus.sessionCount += emittedNonLiveArchivedSessions.size
     }
   }
+
+  const finalLocalBuckets =
+    supersededLiveAntigravitySessionIds.size > 0
+      ? enrichedLocalBuckets.filter(
+          (b) =>
+            !(
+              b.provider === 'antigravity' &&
+              b.sessionIds.length > 0 &&
+              b.sessionIds.every((id) => supersededLiveAntigravitySessionIds.has(id))
+            )
+        )
+      : enrichedLocalBuckets
 
   // Add Orca fallback summary buckets for agents not covered by dedicated local adapters
   const fallback = buildOrcaFallbackBuckets({
@@ -478,7 +642,7 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   sources.push(fallback.sourceStatus)
 
   const mergedBuckets = mergeBuckets([
-    ...enrichedLocalBuckets,
+    ...finalLocalBuckets,
     ...archivedAntigravityBuckets,
     ...fallback.buckets
   ])
@@ -614,10 +778,10 @@ export function buildPeerUsageResponse(options: {
     sessions: 0
   }
   const sessionSet = new Set<string>()
-  const byProvider: Record<string, number> = {}
-  const byModel: Record<string, number> = {}
-  const byOrigin: Record<string, number> = {}
-  const byProject: Record<string, number> = {}
+  const byProviderMap = new Map<string, number>()
+  const byModelMap = new Map<string, number>()
+  const byOriginMap = new Map<string, number>()
+  const byProjectMap = new Map<string, number>()
 
   for (const b of filtered) {
     const t = bucketTotalTokens(b)
@@ -630,12 +794,10 @@ export function buildPeerUsageResponse(options: {
     totals.turns += b.turns
     for (const sid of b.sessionIds) sessionSet.add(sid)
 
-    byProvider[b.provider] =
-      (Object.hasOwn(byProvider, b.provider) ? byProvider[b.provider]! : 0) + t
-    byModel[b.model] = (Object.hasOwn(byModel, b.model) ? byModel[b.model]! : 0) + t
-    byOrigin[b.origin] = (Object.hasOwn(byOrigin, b.origin) ? byOrigin[b.origin]! : 0) + t
-    byProject[b.projectName] =
-      (Object.hasOwn(byProject, b.projectName) ? byProject[b.projectName]! : 0) + t
+    byProviderMap.set(b.provider, (byProviderMap.get(b.provider) ?? 0) + t)
+    byModelMap.set(b.model, (byModelMap.get(b.model) ?? 0) + t)
+    byOriginMap.set(b.origin, (byOriginMap.get(b.origin) ?? 0) + t)
+    byProjectMap.set(b.projectName, (byProjectMap.get(b.projectName) ?? 0) + t)
   }
   totals.sessions = sessionSet.size
 
@@ -649,10 +811,10 @@ export function buildPeerUsageResponse(options: {
     range: { from, to },
     buckets: filtered,
     totals,
-    byProvider,
-    byModel,
-    byOrigin,
-    byProject
+    byProvider: counterMapToRecord(byProviderMap),
+    byModel: counterMapToRecord(byModelMap),
+    byOrigin: counterMapToRecord(byOriginMap),
+    byProject: counterMapToRecord(byProjectMap)
   }
 }
 

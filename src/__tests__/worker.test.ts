@@ -7,6 +7,7 @@ import { antigravityAdapter } from '../adapters/antigravity.ts'
 import {
   type EphemeralSessionArchive,
   PLUGIN_VERSION,
+  buildDashboardSnapshot,
   buildPeerUsageResponse,
   runLocalScan,
   sanitizeEphemeralArchive
@@ -14,6 +15,7 @@ import {
 import { assertStrictJson } from '../json.ts'
 import { PEER_TOKEN_MISMATCH_ERROR } from '../peer-client.ts'
 import { PeerHttpServer } from '../peer-server.ts'
+import { cloneDefaultPricing } from '../pricing.ts'
 import { encodeProtoBytesField, encodeProtoVarintField } from '../protobuf.ts'
 import { LOCAL_PROVIDER_IDS } from '../providers.ts'
 import type { AggregatedBucket, PluginSettingsState } from '../types.ts'
@@ -1064,5 +1066,704 @@ describe('Token Usage Orca Worker integration', () => {
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
+  })
+
+  test('preserves ephemeral sessions when Antigravity is disabled or active DB is unreadable on Full Rescan, and keeps fuller archive over smaller mirror (P1-2, P1-4)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-agy-p1-2-4-'))
+    const writeMultiTurnAgyDb = (
+      dir: string,
+      convId: string,
+      turns: { input: number; cache: number; output: number; tsSec: number }[]
+    ) => {
+      const convDir = path.join(dir, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, `${convId}.db`)
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      turns.forEach((t, idx) => {
+        const usage = Buffer.concat([
+          encodeProtoVarintField(1, 1532),
+          encodeProtoVarintField(2, t.input),
+          encodeProtoVarintField(3, t.output),
+          encodeProtoVarintField(5, t.cache),
+          encodeProtoBytesField(7, `req-${convId}-${idx}`)
+        ])
+        const f1 = Buffer.concat([
+          encodeProtoBytesField(4, usage),
+          encodeProtoBytesField(19, 'gemini-4-neon')
+        ])
+        db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(idx, encodeProtoBytesField(1, f1))
+        const tsMsg = Buffer.concat([encodeProtoVarintField(1, t.tsSec), encodeProtoVarintField(2, 0)])
+        db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(
+          idx,
+          Buffer.concat([encodeProtoBytesField(8, tsMsg), encodeProtoBytesField(9, usage)])
+        )
+      })
+      db.close()
+      return dbPath
+    }
+
+    const baseSettings: PluginSettingsState = {
+      machineAlias: 'Retention Rig',
+      enableAntigravity: true,
+      enableCodex: false,
+      enableKimi: false,
+      enableClaude: false,
+      disabledProviders: [],
+      enableWslScan: false,
+      showCostEstimates: false,
+      showCostInStatusBar: false,
+      refreshIntervalSec: 300,
+      customPaths: [],
+      peerServerEnabled: false,
+      peerServerHost: '127.0.0.1',
+      peerServerPort: 17831,
+      remotePeers: []
+    }
+
+    const sumTokens = (buckets: AggregatedBucket[]) =>
+      buckets.reduce(
+        (s, b) =>
+          s + b.inputTokens + b.cacheReadTokens + b.cacheWriteTokens + b.outputTokens + b.reasoningTokens,
+        0
+      )
+
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+
+      // --- P1-2(a): disable Antigravity -> refresh -> delete dir -> re-enable Antigravity -> session retained ---
+      const dirDisable = path.join(tmpRoot, 'agy-sessions', 'hash-disable')
+      writeMultiTurnAgyDb(dirDisable, 'conv-disable-survive', [
+        { input: 10_000, cache: 20_000, output: 1_000, tsSec: nowSec - 200 }
+      ])
+      const disableSources = () => [
+        {
+          id: 'ag:orca:disable',
+          provider: 'antigravity' as const,
+          path: dirDisable,
+          label: 'Orca AGY',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(dirDisable)
+        }
+      ]
+
+      const live1 = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths: disableSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(live1.buckets), 31_000)
+
+      // Disable Antigravity and refresh (both incremental & full) -> hidden from output, cache NOT destroyed!
+      const whileDisabled = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: { ...baseSettings, enableAntigravity: false },
+        cache: live1.updatedCache,
+        ephemeralArchive: live1.updatedEphemeralArchive,
+        discoveredPaths: disableSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(whileDisabled.buckets), 0)
+      assert.ok(
+        Object.keys(whileDisabled.updatedCache).some((k) => k.startsWith('antigravity::orca::')),
+        'Disabling Antigravity must NOT wipe cached antigravity::orca::* entries'
+      )
+
+      // Delete directory while disabled, then re-enable Antigravity
+      fs.rmSync(dirDisable, { recursive: true, force: true })
+      const reenabled = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: whileDisabled.updatedCache,
+        ephemeralArchive: whileDisabled.updatedEphemeralArchive,
+        discoveredPaths: disableSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(reenabled.buckets), 31_000)
+      assert.ok(reenabled.updatedEphemeralArchive['conv-disable-survive'])
+
+      // --- P1-2(b): Full Rescan with unreadable active DB preserves prior cached session ---
+      const dirUnreadable = path.join(tmpRoot, 'agy-sessions', 'hash-unreadable')
+      const unreadableDbPath = writeMultiTurnAgyDb(dirUnreadable, 'conv-unreadable-fullrescan', [
+        { input: 8_000, cache: 12_000, output: 500, tsSec: nowSec - 150 }
+      ])
+      const unreadableSources = () => [
+        {
+          id: 'ag:orca:unreadable',
+          provider: 'antigravity' as const,
+          path: dirUnreadable,
+          label: 'Orca AGY',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(dirUnreadable)
+        }
+      ]
+      const initialOk = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths: unreadableSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(initialOk.buckets), 20_500)
+
+      // Corrupt active DB file so SQLite read throws during Full Rescan
+      fs.writeFileSync(unreadableDbPath, 'NOT-A-VALID-SQLITE-DATABASE')
+      const fullRescanFailedDb = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        previousCacheForArchive: initialOk.updatedCache,
+        ephemeralArchive: initialOk.updatedEphemeralArchive,
+        discoveredPaths: unreadableSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(
+        sumTokens(fullRescanFailedDb.buckets),
+        20_500,
+        'Full Rescan with unreadable active DB must preserve prior cached session tokens'
+      )
+      assert.ok(
+        Object.keys(fullRescanFailedDb.updatedCache).some((k) => k.startsWith('antigravity::orca::')),
+        'Full Rescan with unreadable active DB must preserve cache entry for future archive promotion'
+      )
+      // Deleting the unreadable DB afterwards still promotes the preserved cache entry into archive
+      fs.rmSync(dirUnreadable, { recursive: true, force: true })
+      const afterUnreadableDeleted = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: fullRescanFailedDb.updatedCache,
+        ephemeralArchive: fullRescanFailedDb.updatedEphemeralArchive,
+        discoveredPaths: unreadableSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(afterUnreadableDeleted.buckets), 20_500)
+      assert.ok(afterUnreadableDeleted.updatedEphemeralArchive['conv-unreadable-fullrescan'])
+
+      // --- P1-4: Reappearing smaller mirror must NOT delete fuller archive or regress/double-count ---
+      const dirFull = path.join(tmpRoot, 'agy-sessions', 'hash-fuller')
+      const dirSmallMirror = path.join(tmpRoot, 'ext-smaller-mirror')
+      writeMultiTurnAgyDb(dirFull, 'conv-full-vs-small', [
+        { input: 10_000, cache: 20_000, output: 500, tsSec: nowSec - 120 },
+        { input: 10_000, cache: 10_000, output: 500, tsSec: nowSec - 100 },
+        { input: 5_000, cache: 5_000, output: 500, tsSec: nowSec - 80 }
+      ]) // Total: 61,500 tokens, 3 turns
+
+      const mirrorSources = () => [
+        {
+          id: 'ag:orca:full',
+          provider: 'antigravity' as const,
+          path: dirFull,
+          label: 'Orca AGY',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(dirFull)
+        },
+        {
+          id: 'ag:ext:small',
+          provider: 'antigravity' as const,
+          path: dirSmallMirror,
+          label: 'External Mirror',
+          origin: 'external' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(dirSmallMirror)
+        }
+      ]
+
+      const fullScan = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths: mirrorSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(fullScan.buckets), 61_500)
+
+      // Delete Orca dir -> archived with 61,500 tokens / 3 turns
+      fs.rmSync(dirFull, { recursive: true, force: true })
+      const archivedScan = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: fullScan.updatedCache,
+        ephemeralArchive: fullScan.updatedEphemeralArchive,
+        discoveredPaths: mirrorSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(archivedScan.buckets), 61_500)
+      assert.ok(archivedScan.updatedEphemeralArchive['conv-full-vs-small'])
+
+      // Now a SMALLER mirror reappears with the same sessionId (10,500 tokens / 1 turn)
+      writeMultiTurnAgyDb(dirSmallMirror, 'conv-full-vs-small', [
+        { input: 5_000, cache: 5_000, output: 500, tsSec: nowSec - 120 }
+      ])
+      const smallMirrorScan = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: archivedScan.updatedCache,
+        ephemeralArchive: archivedScan.updatedEphemeralArchive,
+        discoveredPaths: mirrorSources(),
+        adapters: [antigravityAdapter]
+      })
+      // Must emit ONLY the fuller single copy (61,500 — no regression to 10,500, no double-count 72,000)
+      assert.equal(sumTokens(smallMirrorScan.buckets), 61_500)
+      assert.equal(
+        smallMirrorScan.buckets.reduce((s, b) => s + b.turns, 0),
+        3
+      )
+      assert.ok(
+        smallMirrorScan.updatedEphemeralArchive['conv-full-vs-small'],
+        'Fuller archived snapshot must NOT be deleted by smaller mirror'
+      )
+      const agStatus = smallMirrorScan.sources.find((s) => s.provider === 'antigravity')
+      assert.equal(agStatus?.sessionCount, 1, 'Session count must not double-count superseded smaller mirror')
+
+      // When a genuinely fuller live DB appears (>= tokens and >= turns), live supersedes and cleans archive
+      writeMultiTurnAgyDb(dirFull, 'conv-full-vs-small', [
+        { input: 10_000, cache: 20_000, output: 500, tsSec: nowSec - 120 },
+        { input: 10_000, cache: 10_000, output: 500, tsSec: nowSec - 100 },
+        { input: 5_000, cache: 5_000, output: 500, tsSec: nowSec - 80 },
+        { input: 4_000, cache: 6_000, output: 500, tsSec: nowSec - 60 }
+      ]) // Total: 72,000 tokens, 4 turns
+      const supersededScan = await runLocalScan({
+        machineId: 'm-ret',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: smallMirrorScan.updatedCache,
+        ephemeralArchive: smallMirrorScan.updatedEphemeralArchive,
+        discoveredPaths: mirrorSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(supersededScan.buckets), 72_000)
+      assert.equal(supersededScan.updatedEphemeralArchive['conv-full-vs-small'], undefined)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('refuses destructive archive overwrite on chunk read failure, commits archive before fileCache, and cleans up failed generation chunks (P1-3)', async () => {
+    // --- P1-3(a): Injected chunk read failure throws on loadEphemeralArchive and refuses destructive overwrite ---
+    const mem = new Map<string, unknown>()
+    const makeFakeStorage = (opts?: { failGetKey?: string; failSetKey?: string }) => ({
+      storage: {
+        async get(k: string) {
+          if (opts?.failGetKey && k === opts.failGetKey) {
+            throw new Error(`injected-read-failure:${k}`)
+          }
+          return (mem.get(k) ?? null) as never
+        },
+        async set(k: string, v: unknown) {
+          if (opts?.failSetKey && k === opts.failSetKey) {
+            throw new Error(`injected-write-failure:${k}`)
+          }
+          assertStrictJson(v, `storage.set(${k})`)
+          mem.set(k, v)
+        },
+        async delete(k: string) {
+          mem.delete(k)
+        }
+      },
+      log() {}
+    })
+
+    // Populate a multi-chunk archive (600 sessions -> spans multiple 120KB chunks)
+    const bigArchive: EphemeralSessionArchive = {}
+    for (let i = 0; i < 600; i++) {
+      bigArchive[`sess-${String(i).padStart(4, '0')}`] = {
+        archivedAt: 1_798_500_000_000 + i,
+        buckets: [
+          {
+            day: '2026-12-30',
+            hour: i % 24,
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            origin: 'orca',
+            env: 'native',
+            isSubagent: false,
+            projectName: `project-long-name-${i}`,
+            granularity: 'turn',
+            inputTokens: 1000 + i,
+            cacheReadTokens: 2000,
+            cacheWriteTokens: 0,
+            outputTokens: 300,
+            reasoningTokens: 100,
+            turns: 1,
+            sessionIds: [`sess-${String(i).padStart(4, '0')}`],
+            firstTimestampMs: 1_798_500_000_000 + i,
+            lastTimestampMs: 1_798_500_000_500 + i
+          }
+        ]
+      }
+    }
+
+    await workerMain.saveEphemeralArchive(makeFakeStorage() as never, bigArchive)
+    const gen1Keys = [...mem.keys()].filter((k) => k.startsWith('ephemeralArchiveChunk:v1:1:'))
+    assert.ok(gen1Keys.length >= 2, `Expected multi-chunk archive, got ${gen1Keys.length} chunk(s)`)
+
+    // Injected chunk read failure MUST reject instead of silently returning truncated archive
+    let loadErr: Error | null = null
+    try {
+      await workerMain.loadEphemeralArchive(
+        makeFakeStorage({ failGetKey: 'ephemeralArchiveChunk:v1:1:0' }) as never
+      )
+    } catch (err) {
+      loadErr = err as Error
+    }
+    assert.ok(loadErr !== null, 'Expected loadEphemeralArchive to throw on chunk read failure')
+    assert.ok(loadErr!.message.includes('incomplete'))
+
+    // Verify all 600 sessions are still completely intact in storage
+    const intact = await workerMain.loadEphemeralArchive(makeFakeStorage() as never)
+    assert.equal(Object.keys(intact).length, 600)
+
+    // Injected chunk write failure on gen 2 MUST throw, clean up ALL gen 2 chunks, and preserve gen 1
+    let writeErr: Error | null = null
+    try {
+      await workerMain.saveEphemeralArchive(
+        makeFakeStorage({ failSetKey: 'ephemeralArchiveChunk:v1:2:1' }) as never,
+        bigArchive
+      )
+    } catch (err) {
+      writeErr = err as Error
+    }
+    assert.ok(writeErr !== null, 'Expected saveEphemeralArchive to propagate write failure')
+    const leakedGen2Keys = [...mem.keys()].filter((k) => k.startsWith('ephemeralArchiveChunk:v1:2:'))
+    assert.equal(leakedGen2Keys.length, 0, 'Partial failed gen-2 chunks must be cleaned up')
+    const afterFailedWrite = await workerMain.loadEphemeralArchive(makeFakeStorage() as never)
+    assert.equal(Object.keys(afterFailedWrite).length, 600, 'Previous gen-1 archive must remain intact')
+
+    // --- P1-3(b): End-to-end worker test: write failure preserves vanished session in fileScanCache & read failure refuses archive overwrite ---
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-worker-p1-3-'))
+    const envBackup = {
+      ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      APPDATA: process.env.APPDATA
+    }
+    try {
+      const isolatedHome = path.join(tmpRoot, 'home')
+      const isolatedUserData = path.join(tmpRoot, 'orca-data')
+      const hashDir1 = path.join(isolatedUserData, 'agy-sessions', 'aaaa1111')
+      const hashDir2 = path.join(isolatedUserData, 'agy-sessions', 'bbbb2222')
+      fs.mkdirSync(path.join(hashDir1, 'conversations'), { recursive: true })
+      fs.mkdirSync(path.join(hashDir2, 'conversations'), { recursive: true })
+      fs.mkdirSync(isolatedHome, { recursive: true })
+
+      const writeSimpleAgy = (dir: string, convId: string, tokens: number) => {
+        const db = new DatabaseSync(path.join(dir, 'conversations', `${convId}.db`))
+        db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+        const usage = Buffer.concat([
+          encodeProtoVarintField(1, 1532),
+          encodeProtoVarintField(2, tokens),
+          encodeProtoBytesField(7, `req-${convId}`)
+        ])
+        const f1 = Buffer.concat([
+          encodeProtoBytesField(4, usage),
+          encodeProtoBytesField(19, 'gemini-4-neon')
+        ])
+        db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, encodeProtoBytesField(1, f1))
+        db.close()
+      }
+      writeSimpleAgy(hashDir1, 'conv-durable-1', 11_000)
+      writeSimpleAgy(hashDir2, 'conv-durable-2', 22_000)
+
+      process.env.ORCA_USER_DATA_PATH = isolatedUserData
+      process.env.HOME = isolatedHome
+      process.env.USERPROFILE = isolatedHome
+      process.env.APPDATA = path.join(isolatedHome, 'AppData', 'Roaming')
+
+      const backingStore = new Map<string, unknown>()
+      let failArchiveWrites = false
+      let failArchiveReads = false
+      const writeOrder: string[] = []
+
+      const host = mockHost({
+        settings: {
+          machineAlias: 'Durable Rig',
+          enableAntigravity: true,
+          enableCodex: false,
+          enableKimi: false,
+          enableClaude: false,
+          disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 3600,
+          customPathsJson: '[]',
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeersJson: '[]'
+        },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'agent.listSessions': { sessions: [], truncated: false },
+          'storage.get': (params: { key: string }) => {
+            if (failArchiveReads && params.key.startsWith('ephemeralArchiveChunk:')) {
+              throw new Error(`injected-archive-read-fail:${params.key}`)
+            }
+            return { value: (backingStore.get(params.key) ?? null) as never }
+          },
+          'storage.set': (params: { key: string; value: unknown }) => {
+            writeOrder.push(params.key)
+            if (failArchiveWrites && params.key.startsWith('ephemeralArchive')) {
+              throw new Error(`injected-archive-write-fail:${params.key}`)
+            }
+            assertStrictJson(params.value, `e2e.storage.set(${params.key})`)
+            backingStore.set(params.key, params.value)
+            return { ok: true }
+          },
+          'storage.delete': (params: { key: string }) => {
+            backingStore.delete(params.key)
+            return { ok: true }
+          },
+          'storage.keys': () => ({ keys: [...backingStore.keys()] })
+        }
+      })
+
+      const worker = await mountWorker(workerMain, { host })
+      try {
+        const snap1 = await worker.request('usage.getDashboard', { range: 'all' })
+        assert.equal(snap1.kpis.totalTokens, 33_000)
+
+        // Delete hashDir1 while archive writes fail -> vanished session MUST remain preserved in fileScanCache
+        fs.rmSync(hashDir1, { recursive: true, force: true })
+        failArchiveWrites = true
+        writeOrder.length = 0
+        const snapFailWrite = await worker.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(snapFailWrite.kpis.totalTokens, 33_000)
+
+        // Verify archive write was attempted BEFORE fileScanCache write
+        const firstArchiveWriteIdx = writeOrder.findIndex((k) => k.startsWith('ephemeralArchive'))
+        const firstCacheWriteIdx = writeOrder.findIndex((k) => k.startsWith('fileScanCache'))
+        assert.ok(firstArchiveWriteIdx !== -1, 'Expected archive write attempt')
+        assert.ok(firstCacheWriteIdx !== -1, 'Expected fileScanCache write')
+        assert.ok(
+          firstArchiveWriteIdx < firstCacheWriteIdx,
+          `Archive write must precede fileScanCache write (order: ${writeOrder.join(', ')})`
+        )
+
+        // Verify no orphan archive chunks were left behind after failed archive write
+        const orphanKeys = [...backingStore.keys()].filter((k) =>
+          k.startsWith('ephemeralArchiveChunk:')
+        )
+        assert.equal(orphanKeys.length, 0)
+
+        // Re-enable archive writes -> next refresh MUST still find conv-durable-1 in fileScanCache and archive it!
+        assert.ok(
+          worker.logs.some((l) => l.includes('Ephemeral archive write failed')),
+          'Expected archive write failure log to confirm failure path fired'
+        )
+        failArchiveWrites = false
+        const snapRecovered = await worker.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(snapRecovered.kpis.totalTokens, 33_000)
+        assert.ok(backingStore.get('ephemeralArchiveMeta:v1'), 'Archive should now be committed')
+
+        // Now delete hashDir2 while archive chunk reads fail -> persisted gen-1 archive must NOT be overwritten/truncated
+        fs.rmSync(hashDir2, { recursive: true, force: true })
+        const metaBeforeReadFail = JSON.stringify(backingStore.get('ephemeralArchiveMeta:v1'))
+        failArchiveReads = true
+        await worker.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        assert.ok(
+          worker.logs.some((l) => l.includes('Ephemeral archive load incomplete')),
+          'Expected archive load failure log to confirm read failure path fired'
+        )
+        assert.equal(
+          JSON.stringify(backingStore.get('ephemeralArchiveMeta:v1')),
+          metaBeforeReadFail,
+          'Persisted archive metadata must NOT be overwritten when archive chunk read failed'
+        )
+
+        // Once archive chunk reads recover, both conv-durable-1 (from archive) and conv-durable-2 (preserved in cache) survive!
+        failArchiveReads = false
+        const snapFinal = await worker.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(snapFinal.kpis.totalTokens, 33_000)
+
+        // Also test P1-2(a) end-to-end via mounted worker: disable Antigravity -> refresh -> delete dir -> re-enable
+        const hashDir3 = path.join(isolatedUserData, 'agy-sessions', 'cccc3333')
+        fs.mkdirSync(path.join(hashDir3, 'conversations'), { recursive: true })
+        writeSimpleAgy(hashDir3, 'conv-e2e-disable', 7_000)
+        const snapWith3 = await worker.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(snapWith3.kpis.totalTokens, 40_000)
+
+        await worker.request('sources.setEnabled', { provider: 'antigravity', enabled: false })
+        const snapDisabled = await worker.request('usage.getDashboard', { range: 'all' })
+        assert.equal(snapDisabled.kpis.totalTokens, 0, 'Disabled Antigravity must be suppressed in output')
+
+        fs.rmSync(hashDir3, { recursive: true, force: true })
+        await worker.request('sources.setEnabled', { provider: 'antigravity', enabled: true })
+        const snapReenabled = await worker.request('usage.getDashboard', { range: 'all' })
+        assert.equal(
+          snapReenabled.kpis.totalTokens,
+          40_000,
+          'Re-enabling Antigravity after directory deletion while disabled must retain all sessions'
+        )
+      } finally {
+        await worker.deactivate()
+      }
+    } finally {
+      for (const [k, v] of Object.entries(envBackup)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('aggregates prototype-special project names (__proto__, constructor) safely without empty breakdown or prototype pollution (P2-8)', () => {
+    const nowMs = 1_798_624_900_000
+    const protoBuckets: AggregatedBucket[] = [
+      {
+        day: '2026-12-30',
+        hour: 10,
+        provider: 'antigravity',
+        model: 'gemini-4-neon',
+        origin: 'orca',
+        env: 'native',
+        isSubagent: false,
+        projectName: '__proto__',
+        granularity: 'turn',
+        inputTokens: 1000,
+        cacheReadTokens: 2000,
+        cacheWriteTokens: 0,
+        outputTokens: 500,
+        reasoningTokens: 0,
+        turns: 2,
+        sessionIds: ['s-proto'],
+        firstTimestampMs: nowMs - 1000,
+        lastTimestampMs: nowMs
+      },
+      {
+        day: '2026-12-30',
+        hour: 11,
+        provider: 'codex',
+        model: 'constructor',
+        origin: 'external',
+        env: 'native',
+        isSubagent: false,
+        projectName: 'constructor',
+        granularity: 'turn',
+        inputTokens: 400,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 100,
+        reasoningTokens: 0,
+        turns: 1,
+        sessionIds: ['s-ctor'],
+        firstTimestampMs: nowMs - 500,
+        lastTimestampMs: nowMs
+      }
+    ]
+
+    const peerResp = buildPeerUsageResponse({
+      machineId: 'm-proto',
+      alias: 'Proto Rig',
+      platform: 'win32',
+      lastScanAt: nowMs,
+      buckets: protoBuckets,
+      fromMs: 0,
+      toMs: nowMs
+    })
+    assertStrictJson(peerResp, 'peerResp.prototypeKeys')
+    assert.equal(Object.hasOwn(peerResp.byProject, '__proto__'), true)
+    assert.equal(peerResp.byProject['__proto__'], 3500)
+    assert.equal(Object.hasOwn(peerResp.byProject, 'constructor'), true)
+    assert.equal(peerResp.byProject['constructor'], 500)
+    assert.equal(Object.hasOwn(peerResp.byModel, 'constructor'), true)
+    assert.equal(peerResp.byModel['constructor'], 500)
+    assert.ok(Object.keys(peerResp.byProject).includes('__proto__'))
+    assert.ok(Object.keys(peerResp.byProject).includes('constructor'))
+    assert.equal(({} as Record<string, unknown>)['polluted'], undefined)
+
+    // Dashboard snapshot also preserves both projects cleanly
+    const snap = buildDashboardSnapshot({
+      query: { range: 'all', machineId: 'all', origin: 'all', includeSubagents: true },
+      localMachine: {
+        machineId: 'm-proto',
+        alias: 'Proto Rig',
+        platform: 'win32',
+        isLocal: true,
+        status: 'online',
+        lastSyncedAt: nowMs
+      },
+      machineBuckets: [
+        {
+          machine: {
+            machineId: 'm-proto',
+            alias: 'Proto Rig',
+            platform: 'win32',
+            isLocal: true,
+            status: 'online',
+            lastSyncedAt: nowMs
+          },
+          buckets: protoBuckets
+        }
+      ],
+      sources: [],
+      peerServer: {
+        enabled: false,
+        running: false,
+        host: '127.0.0.1',
+        port: 17831,
+        hasToken: false,
+        state: 'stopped',
+        suggestedHosts: ['127.0.0.1']
+      },
+      peers: [],
+      pricing: cloneDefaultPricing(),
+      settings: {
+        machineAlias: 'Proto Rig',
+        enableAntigravity: true,
+        enableCodex: true,
+        enableKimi: true,
+        enableClaude: true,
+        disabledProviders: [],
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 120,
+        customPaths: [],
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeers: []
+      },
+      lastScanAt: nowMs,
+      secretsProtection: 'os-keyring',
+      isWindows: true,
+      nowMs
+    })
+    assertStrictJson(snap, 'dashboardSnapshot.prototypeKeys')
+    assert.equal(snap.projects.find((p) => p.projectName === '__proto__')?.totalTokens, 3500)
+    assert.equal(snap.projects.find((p) => p.projectName === 'constructor')?.totalTokens, 500)
   })
 })

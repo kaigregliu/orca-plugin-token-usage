@@ -13,6 +13,7 @@ import {
   formatCostUsd,
   formatSummaryText,
   formatTokensCompact,
+  isEphemeralAntigravityCacheKey,
   runLocalScan,
   sanitizeEphemeralArchive
 } from './aggregator.ts'
@@ -82,6 +83,7 @@ interface WorkerRuntime {
   settings: PluginSettingsState
   pricing: PricingTable
   localBuckets: AggregatedBucket[]
+  lastKnownEphemeralArchive: EphemeralSessionArchive
   sources: SourceStatus[]
   peerStatuses: PeerStatus[]
   peerSnapshots: CachedPeerSnapshot[]
@@ -245,20 +247,76 @@ function parseChunkMeta(raw: unknown): ChunkMeta | null {
   return { gen: o.gen, chunks: o.chunks }
 }
 
+type ChunkedLoadResult =
+  | { status: 'missing' }
+  | { status: 'ok'; meta: Record<string, unknown>; chunks: JsonValue[] }
+  | {
+      status: 'incomplete'
+      meta: Record<string, unknown>
+      chunks: (JsonValue | null)[]
+      failedIndices: number[]
+      error: string
+    }
+
 async function loadChunkedStorage(
   storage: Pick<OrcaWorkerApi['storage'], 'get'>,
   metaKey: string,
   chunkKeyPrefix: string
-): Promise<{ meta: Record<string, unknown>; chunks: (JsonValue | null)[] } | null> {
+): Promise<ChunkedLoadResult> {
   const metaRaw = await storage.get(metaKey)
+  if (metaRaw === null || metaRaw === undefined) {
+    return { status: 'missing' }
+  }
   const meta = parseChunkMeta(metaRaw)
-  if (!meta) return null
-  const chunks = await Promise.all(
+  if (!meta) {
+    return {
+      status: 'incomplete',
+      meta: {},
+      chunks: [],
+      failedIndices: [],
+      error: `Invalid chunk metadata for ${metaKey}`
+    }
+  }
+  const settled = await Promise.allSettled(
     Array.from({ length: meta.chunks }, (_, i) =>
-      storage.get(`${chunkKeyPrefix}${meta.gen}:${i}`).catch(() => null)
+      storage.get(`${chunkKeyPrefix}${meta.gen}:${i}`)
     )
   )
-  return { meta: metaRaw as Record<string, unknown>, chunks }
+  const chunks: (JsonValue | null)[] = []
+  const failedIndices: number[] = []
+  let firstError = ''
+  for (let i = 0; i < settled.length; i++) {
+    const item = settled[i]!
+    if (item.status === 'rejected') {
+      chunks.push(null)
+      failedIndices.push(i)
+      if (!firstError) {
+        firstError = `chunk ${i} read failed: ${item.reason instanceof Error ? item.reason.message : String(item.reason)}`
+      }
+    } else if (item.value === null || item.value === undefined) {
+      chunks.push(null)
+      failedIndices.push(i)
+      if (!firstError) {
+        firstError = `chunk ${i} is missing`
+      }
+    } else {
+      chunks.push(item.value)
+    }
+  }
+  if (failedIndices.length > 0) {
+    return {
+      status: 'incomplete',
+      meta: metaRaw as Record<string, unknown>,
+      chunks,
+      failedIndices,
+      error: firstError
+    }
+  }
+  return {
+    status: 'ok',
+    meta: metaRaw as Record<string, unknown>,
+    chunks: chunks as JsonValue[]
+  }
 }
 
 const chunkStorageWriteChains = new Map<string, Promise<void>>()
@@ -274,24 +332,46 @@ async function saveChunkedStorage(
   const run = prev
     .catch(() => {})
     .then(async () => {
-      const prevMeta = parseChunkMeta(await storage.get(metaKey).catch(() => null))
+      const prevMetaRaw = await storage.get(metaKey)
+      let prevMeta: ChunkMeta | null = null
+      if (prevMetaRaw !== null && prevMetaRaw !== undefined) {
+        prevMeta = parseChunkMeta(prevMetaRaw)
+        if (!prevMeta) {
+          throw new Error(`Corrupt chunk metadata for ${metaKey}; refusing unsafe overwrite`)
+        }
+      }
       const nextGen = (prevMeta?.gen ?? 0) + 1
+      const nextChunkKeys = chunks.map((_, i) => `${chunkKeyPrefix}${nextGen}:${i}`)
 
-      // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer, then delete old chunks
-      await Promise.all(
-        chunks.map((chunk, i) => storage.set(`${chunkKeyPrefix}${nextGen}:${i}`, toStrictJson(chunk)))
-      )
-      await storage.set(
-        metaKey,
-        toStrictJson({
-          ...extraMeta,
-          gen: nextGen,
-          chunks: chunks.length
-        })
-      )
+      // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer,
+      // cleaning up any partial nextGen chunks on failure so the previous generation stays intact.
+      try {
+        const writeResults = await Promise.allSettled(
+          chunks.map((chunk, i) => storage.set(nextChunkKeys[i]!, toStrictJson(chunk)))
+        )
+        const firstFailed = writeResults.find(
+          (r): r is PromiseRejectedResult => r.status === 'rejected'
+        )
+        if (firstFailed) {
+          throw firstFailed.reason
+        }
+        await storage.set(
+          metaKey,
+          toStrictJson({
+            ...extraMeta,
+            gen: nextGen,
+            chunks: chunks.length
+          })
+        )
+      } catch (err) {
+        await Promise.allSettled(
+          nextChunkKeys.map((key) => storage.delete(key).catch(() => {}))
+        )
+        throw err
+      }
 
       if (prevMeta) {
-        await Promise.all(
+        await Promise.allSettled(
           Array.from({ length: prevMeta.chunks }, (_, i) =>
             storage.delete(`${chunkKeyPrefix}${prevMeta.gen}:${i}`).catch(() => {})
           )
@@ -320,7 +400,7 @@ async function loadFileCache(orca: OrcaWorkerApi): Promise<FileScanCache> {
       STORAGE_KEYS.fileCacheMeta,
       STORAGE_KEYS.fileCacheChunkPrefix
     )
-    if (!loaded) return merged
+    if (loaded.status === 'missing') return merged
     for (const chunk of loaded.chunks) {
       if (chunk && typeof chunk === 'object' && !Array.isArray(chunk)) {
         Object.assign(merged, chunk as unknown as FileScanCache)
@@ -374,24 +454,26 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
 export async function loadEphemeralArchive(
   orca: Pick<OrcaWorkerApi, 'storage'>
 ): Promise<EphemeralSessionArchive> {
+  const loaded = await loadChunkedStorage(
+    orca.storage,
+    STORAGE_KEYS.ephemeralArchiveMeta,
+    STORAGE_KEYS.ephemeralArchiveChunkPrefix
+  )
+  if (loaded.status === 'missing') return {}
+  if (loaded.status === 'incomplete') {
+    throw new Error(`Ephemeral archive load incomplete: ${loaded.error}`)
+  }
+
   const merged: Record<string, unknown> = Object.create(null)
-  try {
-    const loaded = await loadChunkedStorage(
-      orca.storage,
-      STORAGE_KEYS.ephemeralArchiveMeta,
-      STORAGE_KEYS.ephemeralArchiveChunkPrefix
-    )
-    if (!loaded) return {}
-    for (const chunk of loaded.chunks) {
-      if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) continue
-      for (const [k, v] of Object.entries(chunk as Record<string, unknown>)) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
-        merged[k] = v
-      }
+  for (let i = 0; i < loaded.chunks.length; i++) {
+    const chunk = loaded.chunks[i]
+    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
+      throw new Error(`Ephemeral archive load incomplete: chunk ${i} is malformed`)
     }
-  } catch {
-    // Missing or corrupted archive degrades gracefully to empty
-    return {}
+    for (const [k, v] of Object.entries(chunk as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+      merged[k] = v
+    }
   }
   return sanitizeEphemeralArchive(merged)
 }
@@ -436,6 +518,7 @@ export async function saveEphemeralArchive(
       orca as OrcaWorkerApi,
       `[storage] Failed to persist ephemeral archive: ${err instanceof Error ? err.message : String(err)}`
     )
+    throw err
   }
 }
 
@@ -450,7 +533,7 @@ export function createPeerStorageAdapter(
           `${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`,
           `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:`
         )
-        if (!loaded) return null
+        if (loaded.status !== 'ok') return null
         const m = loaded.meta
         if (
           typeof m.machineId !== 'string' ||
@@ -895,10 +978,20 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
   const settingsSnapshot = rt.settings
 
   try {
-    const [existingCache, existingArchive] = await Promise.all([
-      loadFileCache(rt.orca),
-      loadEphemeralArchive(rt.orca)
-    ])
+    const existingCache = await loadFileCache(rt.orca)
+    let archiveLoadOk = true
+    let archiveWarning: string | null = null
+    let existingArchive: EphemeralSessionArchive = {}
+    try {
+      existingArchive = await loadEphemeralArchive(rt.orca)
+      rt.lastKnownEphemeralArchive = existingArchive
+    } catch (err) {
+      archiveLoadOk = false
+      existingArchive = rt.lastKnownEphemeralArchive
+      archiveWarning = `Ephemeral archive load incomplete (refusing destructive overwrite): ${err instanceof Error ? err.message : String(err)}`
+      safeLog(rt.orca, `[storage] ${archiveWarning}`)
+    }
+
     const localRes = await runLocalScan({
       machineId: rt.machineId,
       platform: process.platform,
@@ -912,13 +1005,50 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
       return
     }
 
+    // Durable commit ordering: commit updated archive BEFORE pruning vanished sessions from fileScanCache.
+    // If archive load was incomplete or archive commit fails, never overwrite archive and keep vanished
+    // antigravity::orca::* cache entries in fileScanCache so no session is silently lost.
+    let archiveCommitted = archiveLoadOk
+    if (localRes.ephemeralArchiveChanged) {
+      if (!archiveLoadOk) {
+        archiveCommitted = false
+        safeLog(
+          rt.orca,
+          '[storage] Skipped ephemeral archive save after incomplete load; preserving vanished session cache entries.'
+        )
+      } else {
+        try {
+          await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive)
+          rt.lastKnownEphemeralArchive = localRes.updatedEphemeralArchive
+        } catch (err) {
+          archiveCommitted = false
+          archiveWarning = `Ephemeral archive write failed (preserving vanished session cache entries): ${err instanceof Error ? err.message : String(err)}`
+          safeLog(rt.orca, `[storage] ${archiveWarning}`)
+        }
+      }
+    }
+
+    let cacheToSave = localRes.updatedCache
+    if (!archiveCommitted) {
+      cacheToSave = { ...localRes.updatedCache }
+      for (const [key, entry] of Object.entries(existingCache)) {
+        if (isEphemeralAntigravityCacheKey(key) && !(key in cacheToSave)) {
+          cacheToSave[key] = entry
+        }
+      }
+    }
+    await saveFileCache(rt.orca, cacheToSave)
+
+    if (archiveWarning) {
+      const agSource = localRes.sources.find((s) => s.provider === 'antigravity')
+      if (agSource && !agSource.warnings.includes(archiveWarning)) {
+        agSource.warnings.push(archiveWarning)
+      }
+    }
+
     rt.localBuckets = localRes.buckets
     rt.sources = localRes.sources
     rt.lastScanAt = localRes.lastScanAt
-    await saveFileCache(rt.orca, localRes.updatedCache)
-    if (localRes.ephemeralArchiveChanged) {
-      await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive)
-    }
 
     if (settingsSnapshot.remotePeers.length > 0) {
       await pullAndMergeRemotePeers(rt, settingsSnapshot.remotePeers)
@@ -1343,6 +1473,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     settings,
     pricing,
     localBuckets: [],
+    lastKnownEphemeralArchive: {},
     sources: [],
     peerStatuses: [],
     peerSnapshots: [],
