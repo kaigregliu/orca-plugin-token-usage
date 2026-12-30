@@ -345,7 +345,9 @@ export async function parseAntigravityConversationDb(options: {
       { g: genTurns.length, s: stepTurns.length }
     ]
 
-    const MAX_DP_CELLS = 2_000_000
+    // Small segments (<= 65,536 cells, <1 MB) use direct flat-array DP; larger segments use
+    // exact linear-space Hirschberg divide-and-conquer optimal alignment (O(min(m, n)) memory).
+    const SMALL_DP_CELLS = 65_536
 
     for (let segIdx = 0; segIdx < segmentBounds.length - 1; segIdx++) {
       const left = segmentBounds[segIdx]!
@@ -414,27 +416,28 @@ export async function parseAntigravityConversationDb(options: {
         return indexDist + tsPenalty + sIdx * 1e-9
       }
 
-      if (m * n <= MAX_DP_CELLS) {
-        const width = n + 1
-        const totalCells = (m + 1) * width
+      const solveSmallDp = (g0: number, g1: number, s0: number, s1: number): void => {
+        const lenG = g1 - g0
+        const lenS = s1 - s0
+        const width = lenS + 1
+        const totalCells = (lenG + 1) * width
         const dpCount = new Int32Array(totalCells)
         const dpCost = new Float64Array(totalCells)
         const choice = new Uint8Array(totalCells) // 1 = skip gen, 2 = skip step, 3 = match
 
-        for (let i = 1; i <= m; i++) {
-          const g = segGens[i - 1]!
+        for (let i = 1; i <= lenG; i++) {
+          const segI = g0 + i - 1
+          const g = segGens[segI]!
           const rowOff = i * width
           const prevRowOff = (i - 1) * width
 
-          for (let j = 1; j <= n; j++) {
-            const s = segSteps[j - 1]!
+          for (let j = 1; j <= lenS; j++) {
+            const s = segSteps[s0 + j - 1]!
 
-            // Option 1: leave gen[i-1] unmatched
             let bestCount = dpCount[prevRowOff + j]!
             let bestCost = dpCost[prevRowOff + j]!
             let bestChoice = 1
 
-            // Option 2: leave step[j-1] unmatched
             const skipStepCount = dpCount[rowOff + j - 1]!
             const skipStepCost = dpCost[rowOff + j - 1]!
             if (
@@ -446,10 +449,9 @@ export async function parseAntigravityConversationDb(options: {
               bestChoice = 2
             }
 
-            // Option 3: match (gen[i-1], step[j-1]) if compatible
             if (isCompatiblePair(g, s)) {
               const matchCount = dpCount[prevRowOff + j - 1]! + 1
-              const matchCost = dpCost[prevRowOff + j - 1]! + computePairCost(i - 1, s)
+              const matchCost = dpCost[prevRowOff + j - 1]! + computePairCost(segI, s)
               if (
                 matchCount > bestCount ||
                 (matchCount === bestCount && matchCost < bestCost)
@@ -466,14 +468,13 @@ export async function parseAntigravityConversationDb(options: {
           }
         }
 
-        // Backtrack optimal order-preserving pairing
-        let i = m
-        let j = n
+        let i = lenG
+        let j = lenS
         while (i > 0 && j > 0) {
           const ch = choice[i * width + j]!
           if (ch === 3) {
-            const g = segGens[i - 1]!
-            const s = segSteps[j - 1]!
+            const g = segGens[g0 + i - 1]!
+            const s = segSteps[s0 + j - 1]!
             genMatchedStep[g] = s
             stepMatchedGen[s] = g
             i--
@@ -484,22 +485,303 @@ export async function parseAntigravityConversationDb(options: {
             j--
           }
         }
-      } else {
-        // Fallback for extreme segment sizes (>2M DP cells): monotonic earliest compatible match
-        let nextMinJ = 0
-        for (let i = 0; i < m; i++) {
-          const g = segGens[i]!
-          for (let j = nextMinJ; j < n; j++) {
+      }
+
+      const alignHirschberg = (g0: number, g1: number, s0: number, s1: number): void => {
+        const lenG = g1 - g0
+        const lenS = s1 - s0
+        if (lenG <= 0 || lenS <= 0) return
+
+        if (lenG === 1) {
+          const g = segGens[g0]!
+          let bestS = -1
+          let bestCost = Infinity
+          for (let j = s0; j < s1; j++) {
             const s = segSteps[j]!
-            if (isCompatiblePair(g, s)) {
-              genMatchedStep[g] = s
-              stepMatchedGen[s] = g
-              nextMinJ = j + 1
-              break
+            if (!isCompatiblePair(g, s)) continue
+            const cost = computePairCost(g0, s)
+            if (cost < bestCost) {
+              bestCost = cost
+              bestS = s
             }
           }
+          if (bestS !== -1) {
+            genMatchedStep[g] = bestS
+            stepMatchedGen[bestS] = g
+          }
+          return
+        }
+
+        if (lenS === 1) {
+          const s = segSteps[s0]!
+          let bestG = -1
+          let bestCost = Infinity
+          for (let i = g0; i < g1; i++) {
+            const g = segGens[i]!
+            if (!isCompatiblePair(g, s)) continue
+            const cost = computePairCost(i, s)
+            if (cost < bestCost) {
+              bestCost = cost
+              bestG = g
+            }
+          }
+          if (bestG !== -1) {
+            genMatchedStep[bestG] = s
+            stepMatchedGen[s] = bestG
+          }
+          return
+        }
+
+        if (lenG * lenS <= SMALL_DP_CELLS) {
+          solveSmallDp(g0, g1, s0, s1)
+          return
+        }
+
+        // Split along the longer axis so rolling DP buffers always use O(min(lenG, lenS)) memory
+        if (lenG >= lenS) {
+          const gMid = g0 + (lenG >> 1)
+          const bufLen = lenS + 1
+
+          // Forward pass over [g0, gMid) x [s0, s1)
+          let fwdPrevCount = new Int32Array(bufLen)
+          let fwdPrevCost = new Float64Array(bufLen)
+          let fwdCurrCount = new Int32Array(bufLen)
+          let fwdCurrCost = new Float64Array(bufLen)
+
+          for (let i = g0; i < gMid; i++) {
+            const g = segGens[i]!
+            fwdCurrCount[0] = 0
+            fwdCurrCost[0] = 0
+            for (let k = 1; k <= lenS; k++) {
+              const s = segSteps[s0 + k - 1]!
+              let bestCount = fwdPrevCount[k]!
+              let bestCost = fwdPrevCost[k]!
+
+              const skipStepCount = fwdCurrCount[k - 1]!
+              const skipStepCost = fwdCurrCost[k - 1]!
+              if (
+                skipStepCount > bestCount ||
+                (skipStepCount === bestCount && skipStepCost < bestCost)
+              ) {
+                bestCount = skipStepCount
+                bestCost = skipStepCost
+              }
+
+              if (isCompatiblePair(g, s)) {
+                const matchCount = fwdPrevCount[k - 1]! + 1
+                const matchCost = fwdPrevCost[k - 1]! + computePairCost(i, s)
+                if (
+                  matchCount > bestCount ||
+                  (matchCount === bestCount && matchCost < bestCost)
+                ) {
+                  bestCount = matchCount
+                  bestCost = matchCost
+                }
+              }
+
+              fwdCurrCount[k] = bestCount
+              fwdCurrCost[k] = bestCost
+            }
+            const tmpC = fwdPrevCount
+            fwdPrevCount = fwdCurrCount
+            fwdCurrCount = tmpC
+            const tmpW = fwdPrevCost
+            fwdPrevCost = fwdCurrCost
+            fwdCurrCost = tmpW
+          }
+
+          // Reverse pass over [gMid, g1) x [s0, s1)
+          let revPrevCount = new Int32Array(bufLen)
+          let revPrevCost = new Float64Array(bufLen)
+          let revCurrCount = new Int32Array(bufLen)
+          let revCurrCost = new Float64Array(bufLen)
+
+          for (let i = g1 - 1; i >= gMid; i--) {
+            const g = segGens[i]!
+            revCurrCount[lenS] = 0
+            revCurrCost[lenS] = 0
+            for (let k = lenS - 1; k >= 0; k--) {
+              const s = segSteps[s0 + k]!
+              let bestCount = revPrevCount[k]!
+              let bestCost = revPrevCost[k]!
+
+              const skipStepCount = revCurrCount[k + 1]!
+              const skipStepCost = revCurrCost[k + 1]!
+              if (
+                skipStepCount > bestCount ||
+                (skipStepCount === bestCount && skipStepCost < bestCost)
+              ) {
+                bestCount = skipStepCount
+                bestCost = skipStepCost
+              }
+
+              if (isCompatiblePair(g, s)) {
+                const matchCount = revPrevCount[k + 1]! + 1
+                const matchCost = revPrevCost[k + 1]! + computePairCost(i, s)
+                if (
+                  matchCount > bestCount ||
+                  (matchCount === bestCount && matchCost < bestCost)
+                ) {
+                  bestCount = matchCount
+                  bestCost = matchCost
+                }
+              }
+
+              revCurrCount[k] = bestCount
+              revCurrCost[k] = bestCost
+            }
+            const tmpC = revPrevCount
+            revPrevCount = revCurrCount
+            revCurrCount = tmpC
+            const tmpW = revPrevCost
+            revPrevCost = revCurrCost
+            revCurrCost = tmpW
+          }
+
+          let bestK = 0
+          let bestCount = -1
+          let bestCost = Infinity
+          for (let k = 0; k <= lenS; k++) {
+            const totalCount = fwdPrevCount[k]! + revPrevCount[k]!
+            const totalCost = fwdPrevCost[k]! + revPrevCost[k]!
+            if (
+              totalCount > bestCount ||
+              (totalCount === bestCount && totalCost < bestCost)
+            ) {
+              bestCount = totalCount
+              bestCost = totalCost
+              bestK = k
+            }
+          }
+
+          const sSplit = s0 + bestK
+          alignHirschberg(g0, gMid, s0, sSplit)
+          alignHirschberg(gMid, g1, sSplit, s1)
+        } else {
+          const sMid = s0 + (lenS >> 1)
+          const bufLen = lenG + 1
+
+          // Forward pass over [g0, g1) x [s0, sMid)
+          let fwdPrevCount = new Int32Array(bufLen)
+          let fwdPrevCost = new Float64Array(bufLen)
+          let fwdCurrCount = new Int32Array(bufLen)
+          let fwdCurrCost = new Float64Array(bufLen)
+
+          for (let j = s0; j < sMid; j++) {
+            const s = segSteps[j]!
+            fwdCurrCount[0] = 0
+            fwdCurrCost[0] = 0
+            for (let k = 1; k <= lenG; k++) {
+              const segI = g0 + k - 1
+              const g = segGens[segI]!
+              let bestCount = fwdPrevCount[k]!
+              let bestCost = fwdPrevCost[k]!
+
+              const skipGenCount = fwdCurrCount[k - 1]!
+              const skipGenCost = fwdCurrCost[k - 1]!
+              if (
+                skipGenCount > bestCount ||
+                (skipGenCount === bestCount && skipGenCost < bestCost)
+              ) {
+                bestCount = skipGenCount
+                bestCost = skipGenCost
+              }
+
+              if (isCompatiblePair(g, s)) {
+                const matchCount = fwdPrevCount[k - 1]! + 1
+                const matchCost = fwdPrevCost[k - 1]! + computePairCost(segI, s)
+                if (
+                  matchCount > bestCount ||
+                  (matchCount === bestCount && matchCost < bestCost)
+                ) {
+                  bestCount = matchCount
+                  bestCost = matchCost
+                }
+              }
+
+              fwdCurrCount[k] = bestCount
+              fwdCurrCost[k] = bestCost
+            }
+            const tmpC = fwdPrevCount
+            fwdPrevCount = fwdCurrCount
+            fwdCurrCount = tmpC
+            const tmpW = fwdPrevCost
+            fwdPrevCost = fwdCurrCost
+            fwdCurrCost = tmpW
+          }
+
+          // Reverse pass over [g0, g1) x [sMid, s1)
+          let revPrevCount = new Int32Array(bufLen)
+          let revPrevCost = new Float64Array(bufLen)
+          let revCurrCount = new Int32Array(bufLen)
+          let revCurrCost = new Float64Array(bufLen)
+
+          for (let j = s1 - 1; j >= sMid; j--) {
+            const s = segSteps[j]!
+            revCurrCount[lenG] = 0
+            revCurrCost[lenG] = 0
+            for (let k = lenG - 1; k >= 0; k--) {
+              const segI = g0 + k
+              const g = segGens[segI]!
+              let bestCount = revPrevCount[k]!
+              let bestCost = revPrevCost[k]!
+
+              const skipGenCount = revCurrCount[k + 1]!
+              const skipGenCost = revCurrCost[k + 1]!
+              if (
+                skipGenCount > bestCount ||
+                (skipGenCount === bestCount && skipGenCost < bestCost)
+              ) {
+                bestCount = skipGenCount
+                bestCost = skipGenCost
+              }
+
+              if (isCompatiblePair(g, s)) {
+                const matchCount = revPrevCount[k + 1]! + 1
+                const matchCost = revPrevCost[k + 1]! + computePairCost(segI, s)
+                if (
+                  matchCount > bestCount ||
+                  (matchCount === bestCount && matchCost < bestCost)
+                ) {
+                  bestCount = matchCount
+                  bestCost = matchCost
+                }
+              }
+
+              revCurrCount[k] = bestCount
+              revCurrCost[k] = bestCost
+            }
+            const tmpC = revPrevCount
+            revPrevCount = revCurrCount
+            revCurrCount = tmpC
+            const tmpW = revPrevCost
+            revPrevCost = revCurrCost
+            revCurrCost = tmpW
+          }
+
+          let bestK = 0
+          let bestCount = -1
+          let bestCost = Infinity
+          for (let k = 0; k <= lenG; k++) {
+            const totalCount = fwdPrevCount[k]! + revPrevCount[k]!
+            const totalCost = fwdPrevCost[k]! + revPrevCost[k]!
+            if (
+              totalCount > bestCount ||
+              (totalCount === bestCount && totalCost < bestCost)
+            ) {
+              bestCount = totalCount
+              bestCost = totalCost
+              bestK = k
+            }
+          }
+
+          const gSplit = g0 + bestK
+          alignHirschberg(g0, gSplit, s0, sMid)
+          alignHirschberg(gSplit, g1, sMid, s1)
         }
       }
+
+      alignHirschberg(0, m, 0, n)
     }
 
     const fallbackTs = options.summary?.lastModifiedMs ?? options.fallbackTimestampMs

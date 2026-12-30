@@ -199,7 +199,7 @@ export function sanitizeEphemeralArchive(
       buckets: mergeBuckets(buckets)
     }
   }
-  return capEphemeralArchive(out, maxEntries).archive
+  return Number.isFinite(maxEntries) ? capEphemeralArchive(out, maxEntries).archive : out
 }
 
 export { PROVIDER_LABELS }
@@ -264,10 +264,9 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   } = options
 
   const archiveSourceCache = previousCacheForArchive ?? cache
-  const initialEphemeralArchive = sanitizeEphemeralArchive(
-    ephemeralArchive,
-    maxEphemeralArchiveEntries
-  )
+  // Preserve all entries from any previously staged Phase-1 generation without premature eviction;
+  // bounded MAX_EPHEMERAL_ARCHIVE_ENTRIES eviction is applied only when building the Phase-3 archive.
+  const initialEphemeralArchive = sanitizeEphemeralArchive(ephemeralArchive, Infinity)
   let preDeleteEphemeralArchive: EphemeralSessionArchive = { ...initialEphemeralArchive }
   let nextEphemeralArchive: EphemeralSessionArchive = { ...initialEphemeralArchive }
   let ephemeralArchiveAdditionsChanged = false
@@ -558,27 +557,9 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       return sids
     }
 
-    // 1. Identify archived entries strictly superseded by live on-disk DBs
-    //    (live totalTokens >= archived totalTokens && live turns >= archived turns).
-    //    Retain them in preDeleteEphemeralArchive until Phase 2 commits fileScanCache,
-    //    and remove them in nextEphemeralArchive (Phase 3) so a cache-write failure never loses data.
-    const supersededArchivedSids = new Set<string>()
-    for (const [archivedSid, entry] of Object.entries(initialEphemeralArchive)) {
-      const entrySids = collectEntrySids(archivedSid, entry)
-      const overlappingLive = new Set<string>()
-      for (const sid of entrySids) {
-        if (liveAntigravitySessionIds.has(sid)) overlappingLive.add(sid)
-      }
-      if (overlappingLive.size === 0) continue
-
-      const archivedCov = computeBucketsCoverage(entry.buckets)
-      const liveCov = sumLiveCoverageForSids(overlappingLive)
-      if (liveCoversArchived(liveCov, archivedCov)) {
-        supersededArchivedSids.add(archivedSid)
-      }
-    }
-
-    // 2. Promote newly vanished antigravity::orca::* cache entries into preDeleteEphemeralArchive
+    // 1. Promote newly vanished antigravity::orca::* cache entries into the working archive FIRST
+    //    (picking the richest coverage between existing archive and newly vanished cache for each sid)
+    //    BEFORE computing live-vs-archive supersession or Phase-3 deletions.
     const vanishedBySession = new Map<string, AggregatedBucket[]>()
     for (const [cacheKey, entry] of Object.entries(archiveSourceCache)) {
       if (!isEphemeralAntigravityCacheKey(cacheKey)) continue
@@ -638,17 +619,27 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
       }
     }
 
-    // 3. Build final post-delete archive (removing superseded live entries) and enforce bounded size.
-    //    Keep preDeleteEphemeralArchive padded by supersededArchivedSids.size so Phase 1 never
-    //    prematurely evicts a superseded entry before Phase 2 durably commits fileScanCache.
-    if (ephemeralArchiveAdditionsChanged) {
-      const cappedPreDelete = capEphemeralArchive(
-        preDeleteEphemeralArchive,
-        maxEphemeralArchiveEntries + supersededArchivedSids.size
-      )
-      preDeleteEphemeralArchive = cappedPreDelete.archive
+    // 2. Compute live-vs-archive supersession against the POST-PROMOTION working archive
+    //    so a promoted richer snapshot (e.g. 150) is never superseded/deleted by a smaller live mirror (e.g. 120).
+    //    Keep preDeleteEphemeralArchive completely uncapped for Phase 1 so superseded entries are never
+    //    evicted before Phase 2 durably commits fileScanCache.
+    const supersededArchivedSids = new Set<string>()
+    for (const [archivedSid, entry] of Object.entries(preDeleteEphemeralArchive)) {
+      const entrySids = collectEntrySids(archivedSid, entry)
+      const overlappingLive = new Set<string>()
+      for (const sid of entrySids) {
+        if (liveAntigravitySessionIds.has(sid)) overlappingLive.add(sid)
+      }
+      if (overlappingLive.size === 0) continue
+
+      const archivedCov = computeBucketsCoverage(entry.buckets)
+      const liveCov = sumLiveCoverageForSids(overlappingLive)
+      if (liveCoversArchived(liveCov, archivedCov)) {
+        supersededArchivedSids.add(archivedSid)
+      }
     }
 
+    // 3. Build final Phase-3 post-delete archive (removing superseded entries and applying the bounded cap).
     const postDeleteArchive: EphemeralSessionArchive = {}
     for (const [sid, entry] of Object.entries(preDeleteEphemeralArchive)) {
       if (supersededArchivedSids.has(sid)) continue

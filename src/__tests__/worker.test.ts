@@ -2262,4 +2262,458 @@ describe('Token Usage Orca Worker integration', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  test('preserves uncapped 2001-entry Phase-1 staged archive, recomputes supersession after promotion (100/150/120), and persists >180KB 500-hour entries across split chunks without silent drops (R3 P1-2, P1-3, P1-4)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-r3-p1-'))
+    const envBackup = {
+      ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      APPDATA: process.env.APPDATA
+    }
+
+    const sumTokens = (buckets: AggregatedBucket[]) =>
+      buckets.reduce(
+        (s, b) =>
+          s + b.inputTokens + b.cacheReadTokens + b.cacheWriteTokens + b.outputTokens + b.reasoningTokens,
+        0
+      )
+
+    const writeAgyHourlyDb = (
+      dir: string,
+      convId: string,
+      turns: { input: number; tsSec: number }[]
+    ) => {
+      const convDir = path.join(dir, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, `${convId}.db`)
+      if (fs.existsSync(dbPath)) fs.rmSync(dbPath, { force: true })
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      db.exec('BEGIN;')
+      const insGen = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
+      const insStep = db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+      turns.forEach((t, idx) => {
+        const usage = Buffer.concat([
+          encodeProtoVarintField(1, 1532),
+          encodeProtoVarintField(2, t.input),
+          encodeProtoBytesField(7, `req-${convId}-${idx}`)
+        ])
+        const f1 = Buffer.concat([
+          encodeProtoBytesField(4, usage),
+          encodeProtoBytesField(19, 'gemini-4-neon')
+        ])
+        insGen.run(idx, encodeProtoBytesField(1, f1))
+        const tsMsg = Buffer.concat([encodeProtoVarintField(1, t.tsSec), encodeProtoVarintField(2, 0)])
+        insStep.run(idx, Buffer.concat([encodeProtoBytesField(8, tsMsg), encodeProtoBytesField(9, usage)]))
+      })
+      db.exec('COMMIT;')
+      db.close()
+      return dbPath
+    }
+
+    const baseSettings: PluginSettingsState = {
+      machineAlias: 'R3 Rig',
+      enableAntigravity: true,
+      enableCodex: false,
+      enableKimi: false,
+      enableClaude: false,
+      disabledProviders: [],
+      enableWslScan: false,
+      showCostEstimates: false,
+      showCostInStatusBar: false,
+      refreshIntervalSec: 3600,
+      customPaths: [],
+      peerServerEnabled: false,
+      peerServerHost: '127.0.0.1',
+      peerServerPort: 17831,
+      remotePeers: []
+    }
+
+    try {
+      const isolatedHome = path.join(tmpRoot, 'home')
+      const isolatedUserData = path.join(tmpRoot, 'orca-data')
+      fs.mkdirSync(isolatedHome, { recursive: true })
+      process.env.ORCA_USER_DATA_PATH = isolatedUserData
+      process.env.HOME = isolatedHome
+      process.env.USERPROFILE = isolatedHome
+      process.env.APPDATA = path.join(isolatedHome, 'AppData', 'Roaming')
+
+      const nowSec = Math.floor(Date.now() / 1000)
+
+      // --- R3 P1-3: Single sid with archived 100 + vanished richer cache 150 + live mirror 120 ---
+      // Must emit single 150 (not 120), MUST NOT delete 150 in Phase 3, and retains 150 after live mirror deletion.
+      const dirLiveMirror = path.join(tmpRoot, 'ext-mirror-120')
+      writeAgyHourlyDb(dirLiveMirror, 'conv-100-150-120', [{ input: 120, tsSec: nowSec - 60 }])
+      const mkBucket = (sid: string, tokens: number, tsMs: number): AggregatedBucket => ({
+        day: new Date(tsMs).toISOString().slice(0, 10),
+        hour: new Date(tsMs).getUTCHours(),
+        provider: 'antigravity',
+        model: 'gemini-4-neon',
+        origin: 'orca',
+        env: 'native',
+        isSubagent: false,
+        projectName: 'r3-proj',
+        granularity: 'turn',
+        inputTokens: tokens,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        turns: 1,
+        sessionIds: [sid],
+        firstTimestampMs: tsMs,
+        lastTimestampMs: tsMs
+      })
+      const existingArchive100: EphemeralSessionArchive = {
+        'conv-100-150-120': {
+          archivedAt: (nowSec - 300) * 1000,
+          buckets: [mkBucket('conv-100-150-120', 100, (nowSec - 300) * 1000)]
+        }
+      }
+      const vanishedCache150 = {
+        'antigravity::orca::native::/vanished/hash/conversations/conv-100-150-120.db': {
+          mtimeMs: (nowSec - 120) * 1000,
+          size: 8192,
+          sessionCount: 1,
+          buckets: [mkBucket('conv-100-150-120', 150, (nowSec - 120) * 1000)],
+          warnings: []
+        }
+      }
+      const mirrorSources = () => [
+        {
+          id: 'ag:ext:mirror120',
+          provider: 'antigravity' as const,
+          path: dirLiveMirror,
+          label: 'External Mirror',
+          origin: 'external' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(dirLiveMirror)
+        }
+      ]
+
+      const scanPromo = await runLocalScan({
+        machineId: 'm-r3',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: vanishedCache150,
+        ephemeralArchive: existingArchive100,
+        discoveredPaths: mirrorSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(scanPromo.buckets), 150, 'Must emit single promoted 150 (not live mirror 120)')
+      assert.equal(scanPromo.ephemeralArchiveAdditionsChanged, true)
+      assert.equal(
+        scanPromo.ephemeralArchiveDeletionsPending,
+        false,
+        'Promoted 150 must NOT be marked for Phase-3 deletion by smaller live mirror 120'
+      )
+      assert.ok(scanPromo.updatedEphemeralArchive['conv-100-150-120'])
+      assert.equal(sumTokens(scanPromo.updatedEphemeralArchive['conv-100-150-120']!.buckets), 150)
+
+      // Deleting the live mirror 120 still retains 150
+      fs.rmSync(dirLiveMirror, { recursive: true, force: true })
+      const scanAfterMirrorDel = await runLocalScan({
+        machineId: 'm-r3',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: scanPromo.updatedCache,
+        ephemeralArchive: scanPromo.updatedEphemeralArchive,
+        discoveredPaths: mirrorSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(scanAfterMirrorDel.buckets), 150)
+      assert.ok(scanAfterMirrorDel.updatedEphemeralArchive['conv-100-150-120'])
+
+      // --- R3 P1-2: 2000 archived sessions (oldest is superseded sid) + 1 newly vanished promotion + fileScanCache write failure ---
+      const store2001 = new Map<string, unknown>()
+      const makeStoreOrca = (opts?: { failFileCacheSet?: boolean }) => ({
+        storage: {
+          async get(k: string) {
+            return (store2001.get(k) ?? null) as never
+          },
+          async set(k: string, v: unknown) {
+            if (opts?.failFileCacheSet && k.startsWith('fileScanCache')) {
+              throw new Error(`injected-cache-fail:${k}`)
+            }
+            assertStrictJson(v, `store2001.set(${k})`)
+            const bytes = Buffer.byteLength(JSON.stringify(v), 'utf8')
+            assert.ok(bytes <= 125_000, `Chunk ${k} exceeded safe limit (${bytes} bytes)`)
+            store2001.set(k, v)
+          },
+          async delete(k: string) {
+            store2001.delete(k)
+          }
+        },
+        log() {}
+      })
+
+      // Seed 2000 archived sessions where 'conv-oldest-sid' is strictly the oldest
+      const seedArchive2000: EphemeralSessionArchive = {}
+      const oldestTsMs = (nowSec - 100_000) * 1000
+      seedArchive2000['conv-oldest-sid'] = {
+        archivedAt: oldestTsMs,
+        buckets: [mkBucket('conv-oldest-sid', 100, oldestTsMs)]
+      }
+      for (let i = 1; i < 2000; i++) {
+        const sid = `conv-arch-${String(i).padStart(4, '0')}`
+        const tsMs = oldestTsMs + i * 1000
+        seedArchive2000[sid] = {
+          archivedAt: tsMs,
+          buckets: [mkBucket(sid, 10, tsMs)]
+        }
+      }
+      await workerMain.saveEphemeralArchive(makeStoreOrca() as never, seedArchive2000)
+
+      // Seed fileScanCache with 1 newly vanished session ('conv-new-vanished')
+      await workerMain.saveFileCache(makeStoreOrca() as never, {
+        'antigravity::orca::native::/vanished/new/conversations/conv-new-vanished.db': {
+          mtimeMs: (nowSec - 10) * 1000,
+          size: 4096,
+          sessionCount: 1,
+          buckets: [mkBucket('conv-new-vanished', 75, (nowSec - 10) * 1000)],
+          warnings: []
+        }
+      })
+
+      // Place live DB for oldest superseded 'conv-oldest-sid' (120 tokens, newer timestamp) on disk
+      const hashOldest = path.join(isolatedUserData, 'agy-sessions', 'oldest2001')
+      writeAgyHourlyDb(hashOldest, 'conv-oldest-sid', [{ input: 120, tsSec: nowSec }])
+
+      let failCache2001 = true
+      const host2001 = mockHost({
+        settings: {
+          machineAlias: 'Cap2001 Rig',
+          enableAntigravity: true,
+          enableCodex: false,
+          enableKimi: false,
+          enableClaude: false,
+          disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 3600,
+          customPathsJson: '[]',
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeersJson: '[]'
+        },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'agent.listSessions': { sessions: [], truncated: false },
+          'storage.get': (params: { key: string }) => ({
+            value: (store2001.get(params.key) ?? null) as never
+          }),
+          'storage.set': (params: { key: string; value: unknown }) => {
+            if (failCache2001 && params.key.startsWith('fileScanCache')) {
+              throw new Error(`injected-cache-fail:${params.key}`)
+            }
+            assertStrictJson(params.value, `host2001.set(${params.key})`)
+            store2001.set(params.key, params.value)
+            return { ok: true }
+          },
+          'storage.delete': (params: { key: string }) => {
+            store2001.delete(params.key)
+            return { ok: true }
+          },
+          'storage.keys': () => ({ keys: [...store2001.keys()] })
+        }
+      })
+
+      const worker2001 = await mountWorker(workerMain, { host: host2001 })
+      try {
+        await worker2001.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+
+        // Phase-1 staged archive MUST preserve ALL 2001 entries (including oldest superseded 'conv-oldest-sid') across reload!
+        const reloaded2001 = await workerMain.loadEphemeralArchive(makeStoreOrca())
+        assert.equal(
+          Object.keys(reloaded2001).length,
+          2001,
+          'Phase-1 staged archive must preserve all 2001 entries without premature 2000-entry cap'
+        )
+        assert.ok(reloaded2001['conv-oldest-sid'], 'Oldest superseded sid must survive Phase-1 staging')
+        assert.ok(reloaded2001['conv-new-vanished'], 'Newly promoted session must be in Phase-1 staged archive')
+
+        // Even if live DB is deleted immediately while cache writes still fail, reload still retains 'conv-oldest-sid'
+        fs.rmSync(hashOldest, { recursive: true, force: true })
+        await worker2001.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        const reloadedAfterDelete = await workerMain.loadEphemeralArchive(makeStoreOrca())
+        assert.equal(Object.keys(reloadedAfterDelete).length, 2001)
+        assert.ok(reloadedAfterDelete['conv-oldest-sid'])
+
+        // When live DB (120, newest ts) is present and fileScanCache recovers, Phase 3 trims archive to 2000 cleanly,
+        // and subsequently deleting the live DB promotes & retains 'conv-oldest-sid' (120)
+        writeAgyHourlyDb(hashOldest, 'conv-oldest-sid', [{ input: 120, tsSec: nowSec }])
+        failCache2001 = false
+        await worker2001.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        const trimmed2000 = await workerMain.loadEphemeralArchive(makeStoreOrca())
+        assert.equal(Object.keys(trimmed2000).length, 2000, 'Phase 3 must apply 2000-entry cap after saveFileCache succeeds')
+        assert.equal(trimmed2000['conv-oldest-sid'], undefined)
+
+        fs.rmSync(hashOldest, { recursive: true, force: true })
+        await worker2001.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        const afterCleanDelete = await workerMain.loadEphemeralArchive(makeStoreOrca())
+        assert.ok(afterCleanDelete['conv-oldest-sid'], 'Deleting live DB after clean cache commit must retain sid')
+        assert.equal(sumTokens(afterCleanDelete['conv-oldest-sid']!.buckets), 120)
+      } finally {
+        await worker2001.deactivate()
+      }
+
+      // --- R3 P1-4: 500-hour SQLite fixture producing >180KB single cache entry replacing archived 100 ---
+      const store500h = new Map<string, unknown>()
+      const hash500h = path.join(isolatedUserData, 'agy-sessions', 'big500h')
+      // Seed archived 100 for 'conv-500h' first
+      const seed500hArchive: EphemeralSessionArchive = {
+        'conv-500h': {
+          archivedAt: (nowSec - 1_000_000) * 1000,
+          buckets: [mkBucket('conv-500h', 100, (nowSec - 1_000_000) * 1000)]
+        }
+      }
+      await workerMain.saveEphemeralArchive(
+        {
+          storage: {
+            async get(k: string) {
+              return (store500h.get(k) ?? null) as never
+            },
+            async set(k: string, v: unknown) {
+              store500h.set(k, v)
+            },
+            async delete(k: string) {
+              store500h.delete(k)
+            }
+          },
+          log() {}
+        },
+        seed500hArchive
+      )
+
+      // Write a 500-hour live DB (500 distinct hourly buckets -> ~185KB+ single fileScanCache & archive entry!)
+      const turns500h = Array.from({ length: 500 }, (_, h) => ({
+        input: 50,
+        tsSec: nowSec - (500 - h) * 3600
+      })) // Total: 25,000 tokens across 500 distinct hours
+      writeAgyHourlyDb(hash500h, 'conv-500h', turns500h)
+
+      let maxObservedChunkBytes = 0
+      let splitChunksWritten = 0
+      const host500h = mockHost({
+        settings: {
+          machineAlias: 'Big500h Rig',
+          enableAntigravity: true,
+          enableCodex: false,
+          enableKimi: false,
+          enableClaude: false,
+          disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 3600,
+          customPathsJson: '[]',
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeersJson: '[]'
+        },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'agent.listSessions': { sessions: [], truncated: false },
+          'storage.get': (params: { key: string }) => ({
+            value: (store500h.get(params.key) ?? null) as never
+          }),
+          'storage.set': (params: { key: string; value: unknown }) => {
+            assertStrictJson(params.value, `host500h.set(${params.key})`)
+            const bytes = Buffer.byteLength(JSON.stringify(params.value), 'utf8')
+            if (bytes > maxObservedChunkBytes) maxObservedChunkBytes = bytes
+            assert.ok(bytes <= 120_000, `Chunk ${params.key} (${bytes} bytes) must stay <= 120,000 bytes`)
+            if (
+              params.value &&
+              typeof params.value === 'object' &&
+              !Array.isArray(params.value) &&
+              (params.value as Record<string, unknown>).__orcaSplitEntry === 1
+            ) {
+              splitChunksWritten++
+            }
+            store500h.set(params.key, params.value)
+            return { ok: true }
+          },
+          'storage.delete': (params: { key: string }) => {
+            store500h.delete(params.key)
+            return { ok: true }
+          },
+          'storage.keys': () => ({ keys: [...store500h.keys()] })
+        }
+      })
+
+      const worker500h = await mountWorker(workerMain, { host: host500h })
+      try {
+        const snapLive500h = await worker500h.request('usage.getDashboard', { range: 'all' })
+        assert.equal(snapLive500h.kpis.totalTokens, 25_000)
+
+        // Verify the oversized >180KB cache entry was persisted cleanly across split chunks (NOT silently skipped!)
+        const reloadedCache500h = await workerMain.loadFileCache({
+          storage: {
+            async get(k: string) {
+              return (store500h.get(k) ?? null) as never
+            }
+          }
+        })
+        const cacheEntryKey = Object.keys(reloadedCache500h).find((k) => k.includes('conv-500h'))
+        assert.ok(cacheEntryKey, 'Oversized 500-hour cache entry must be persisted and reloadable')
+        const serializedEntryBytes = Buffer.byteLength(
+          JSON.stringify({ [cacheEntryKey!]: reloadedCache500h[cacheEntryKey!] }),
+          'utf8'
+        )
+        assert.ok(
+          serializedEntryBytes > 160_000,
+          `Expected oversized entry >160KB, got ${serializedEntryBytes} bytes`
+        )
+        assert.equal(reloadedCache500h[cacheEntryKey!]!.buckets.length, 500)
+        assert.ok(splitChunksWritten >= 2, 'Oversized entry must be split across multiple bounded chunks')
+        assert.ok(maxObservedChunkBytes <= 120_000)
+
+        // Now DELETE the 500-hour DB -> promotes full 500-hour entry (>160KB) into ephemeralArchive across split chunks!
+        fs.rmSync(hash500h, { recursive: true, force: true })
+        const snapAfterDelete500h = await worker500h.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(
+          snapAfterDelete500h.kpis.totalTokens,
+          25_000,
+          'Deleting 500-hour DB must retain full 25,000 tokens (NOT 0!)'
+        )
+
+        const reloadedArch500h = await workerMain.loadEphemeralArchive({
+          storage: {
+            async get(k: string) {
+              return (store500h.get(k) ?? null) as never
+            }
+          }
+        })
+        assert.ok(reloadedArch500h['conv-500h'])
+        assert.equal(reloadedArch500h['conv-500h']!.buckets.length, 500)
+        assert.equal(sumTokens(reloadedArch500h['conv-500h']!.buckets), 25_000)
+
+        // Full Rescan after deletion also retains all 25,000 tokens
+        const snapFullRescan500h = await worker500h.request('usage.refresh', {
+          forceFull: true,
+          query: { range: 'all' }
+        })
+        assert.equal(snapFullRescan500h.kpis.totalTokens, 25_000)
+      } finally {
+        await worker500h.deactivate()
+      }
+    } finally {
+      for (const [k, v] of Object.entries(envBackup)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

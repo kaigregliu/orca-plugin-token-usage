@@ -5,6 +5,7 @@ import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { FileScanCache } from './adapters/index.ts'
 import {
   type EphemeralSessionArchive,
+  MAX_EPHEMERAL_ARCHIVE_ENTRIES,
   type MachineBucketsInput,
   PLUGIN_VERSION,
   buildDashboardSnapshot,
@@ -393,6 +394,213 @@ async function saveChunkedStorage(
   }
 }
 
+type SplitEntryChunk = {
+  __orcaSplitEntry: 1
+  key: string
+  part: number
+  totalParts: number
+  data: string
+}
+
+function isSplitEntryChunk(chunk: Record<string, unknown>): chunk is SplitEntryChunk {
+  return (
+    chunk.__orcaSplitEntry === 1 &&
+    typeof chunk.key === 'string' &&
+    typeof chunk.part === 'number' &&
+    typeof chunk.totalParts === 'number' &&
+    typeof chunk.data === 'string' &&
+    Object.keys(chunk).length === 5
+  )
+}
+
+function sliceStringByJsonBudget(str: string, maxJsonBytes: number): string[] {
+  if (maxJsonBytes < 64) {
+    throw new Error(`Chunk JSON byte budget too small (${maxJsonBytes})`)
+  }
+  const slices: string[] = []
+  let offset = 0
+  const totalLen = str.length
+
+  while (offset < totalLen) {
+    const maxChars = Math.min(totalLen - offset, maxJsonBytes)
+    let end = Math.min(totalLen, offset + maxChars)
+    if (
+      end < totalLen &&
+      end > offset + 1 &&
+      str.charCodeAt(end - 1) >= 0xd800 &&
+      str.charCodeAt(end - 1) <= 0xdbff
+    ) {
+      end--
+    }
+
+    if (Buffer.byteLength(JSON.stringify(str.slice(offset, end)), 'utf8') > maxJsonBytes) {
+      let lo = 1
+      let hi = end - offset
+      while (lo < hi) {
+        const mid = lo + ((hi - lo + 1) >> 1)
+        const bytes = Buffer.byteLength(JSON.stringify(str.slice(offset, offset + mid)), 'utf8')
+        if (bytes <= maxJsonBytes) {
+          lo = mid
+        } else {
+          hi = mid - 1
+        }
+      }
+      end = offset + lo
+      if (
+        end < totalLen &&
+        end > offset + 1 &&
+        str.charCodeAt(end - 1) >= 0xd800 &&
+        str.charCodeAt(end - 1) <= 0xdbff
+      ) {
+        end--
+      }
+    }
+
+    const piece = str.slice(offset, end)
+    if (piece.length === 0 || Buffer.byteLength(JSON.stringify(piece), 'utf8') > maxJsonBytes) {
+      throw new Error('Failed to slice oversized storage entry within chunk byte budget')
+    }
+    slices.push(piece)
+    offset = end
+  }
+
+  return slices.length > 0 ? slices : ['']
+}
+
+function packRecordChunks(record: Record<string, unknown>): JsonValue[] {
+  const chunks: JsonValue[] = []
+  let current: Record<string, JsonValue> = {}
+  let currentBytes = 2 // "{}"
+
+  for (const [k, v] of Object.entries(record)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+    const strictEntry = toStrictJson(v)
+    const pairJson = `${JSON.stringify(k)}:${JSON.stringify(strictEntry)}`
+    const pairBytes = Buffer.byteLength(pairJson, 'utf8')
+
+    if (2 + pairBytes > MAX_CACHE_CHUNK_BYTES) {
+      // Persist oversized single entry across multiple strict-JSON split chunks rather than dropping it
+      const overhead = Buffer.byteLength(
+        JSON.stringify({
+          __orcaSplitEntry: 1,
+          key: k,
+          part: 999_999,
+          totalParts: 999_999,
+          data: ''
+        }),
+        'utf8'
+      )
+      const dataBudget = MAX_CACHE_CHUNK_BYTES - overhead
+      if (dataBudget < 1024) {
+        throw new Error(`Storage entry key exceeds chunk byte budget: ${k.slice(0, 64)}`)
+      }
+      const serialized = JSON.stringify(strictEntry)
+      const slices = sliceStringByJsonBudget(serialized, dataBudget)
+      for (let p = 0; p < slices.length; p++) {
+        const splitChunk: SplitEntryChunk = {
+          __orcaSplitEntry: 1,
+          key: k,
+          part: p,
+          totalParts: slices.length,
+          data: slices[p]!
+        }
+        if (Buffer.byteLength(JSON.stringify(splitChunk), 'utf8') > MAX_CACHE_CHUNK_BYTES) {
+          throw new Error(`Split chunk ${p}/${slices.length} exceeded byte budget for key ${k.slice(0, 64)}`)
+        }
+        chunks.push(splitChunk as unknown as JsonValue)
+      }
+      continue
+    }
+
+    const extraBytes = Object.keys(current).length > 0 ? pairBytes + 1 : pairBytes
+    if (currentBytes + extraBytes > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
+      chunks.push(current)
+      current = {}
+      currentBytes = 2
+    }
+    current[k] = strictEntry
+    currentBytes += Object.keys(current).length > 1 ? pairBytes + 1 : pairBytes
+  }
+
+  if (Object.keys(current).length > 0) {
+    chunks.push(current)
+  }
+
+  return chunks
+}
+
+function unpackRecordChunks(
+  chunks: readonly JsonValue[],
+  label: string
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = Object.create(null)
+  const splitGroups = new Map<string, { totalParts: number; parts: Map<number, string> }>()
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]
+    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
+      throw new Error(`${label} load incomplete: chunk ${i} is malformed`)
+    }
+    const rec = chunk as Record<string, unknown>
+    if (isSplitEntryChunk(rec)) {
+      if (
+        !Number.isInteger(rec.totalParts) ||
+        rec.totalParts <= 0 ||
+        !Number.isInteger(rec.part) ||
+        rec.part < 0 ||
+        rec.part >= rec.totalParts
+      ) {
+        throw new Error(`${label} load incomplete: chunk ${i} has invalid split metadata`)
+      }
+      if (rec.key === '__proto__' || rec.key === 'constructor' || rec.key === 'prototype') {
+        continue
+      }
+      let group = splitGroups.get(rec.key)
+      if (!group) {
+        group = { totalParts: rec.totalParts, parts: new Map() }
+        splitGroups.set(rec.key, group)
+      } else if (group.totalParts !== rec.totalParts) {
+        throw new Error(`${label} load incomplete: inconsistent split totalParts for ${rec.key}`)
+      }
+      if (group.parts.has(rec.part)) {
+        throw new Error(`${label} load incomplete: duplicate split part ${rec.part} for ${rec.key}`)
+      }
+      group.parts.set(rec.part, rec.data)
+      continue
+    }
+
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+      merged[k] = v
+    }
+  }
+
+  for (const [key, group] of splitGroups.entries()) {
+    if (group.parts.size !== group.totalParts) {
+      throw new Error(
+        `${label} load incomplete: split entry ${key} missing parts (${group.parts.size}/${group.totalParts})`
+      )
+    }
+    const ordered: string[] = new Array(group.totalParts)
+    for (let p = 0; p < group.totalParts; p++) {
+      const partData = group.parts.get(p)
+      if (partData === undefined) {
+        throw new Error(`${label} load incomplete: split entry ${key} missing part ${p}`)
+      }
+      ordered[p] = partData
+    }
+    try {
+      merged[key] = JSON.parse(ordered.join('')) as unknown
+    } catch (err) {
+      throw new Error(
+        `${label} load incomplete: split entry ${key} JSON parse failed: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+  }
+
+  return merged
+}
+
 export async function loadFileCache(
   orca: { storage: Pick<OrcaWorkerApi['storage'], 'get'> }
 ): Promise<FileScanCache> {
@@ -406,16 +614,10 @@ export async function loadFileCache(
     throw new Error(`File scan cache load incomplete: ${loaded.error}`)
   }
 
+  const rawMerged = unpackRecordChunks(loaded.chunks, 'File scan cache')
   const merged: FileScanCache = {}
-  for (let i = 0; i < loaded.chunks.length; i++) {
-    const chunk = loaded.chunks[i]
-    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
-      throw new Error(`File scan cache load incomplete: chunk ${i} is malformed`)
-    }
-    for (const [k, v] of Object.entries(chunk as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
-      merged[k] = v as FileScanCache[string]
-    }
+  for (const [k, v] of Object.entries(rawMerged)) {
+    merged[k] = v as FileScanCache[string]
   }
   return merged
 }
@@ -425,29 +627,7 @@ export async function saveFileCache(
   cache: FileScanCache
 ): Promise<void> {
   try {
-    const chunks: JsonValue[] = []
-    let current: FileScanCache = {}
-    let currentBytes = 2
-
-    for (const [k, v] of Object.entries(cache)) {
-      const strictEntry = toStrictJson(v)
-      const entrySize = Buffer.byteLength(JSON.stringify({ [k]: strictEntry }), 'utf8')
-      if (entrySize > MAX_CACHE_CHUNK_BYTES) {
-        // Skip single oversized file entry so it does not abort persistence for all other files
-        continue
-      }
-      if (currentBytes + entrySize > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
-        chunks.push(current as unknown as JsonValue)
-        current = {}
-        currentBytes = 2
-      }
-      current[k] = strictEntry as unknown as FileScanCache[string]
-      currentBytes += entrySize
-    }
-    if (Object.keys(current).length > 0) {
-      chunks.push(current as unknown as JsonValue)
-    }
-
+    const chunks = packRecordChunks(cache as Record<string, unknown>)
     await saveChunkedStorage(
       orca.storage,
       STORAGE_KEYS.fileCacheMeta,
@@ -476,49 +656,21 @@ export async function loadEphemeralArchive(
     throw new Error(`Ephemeral archive load incomplete: ${loaded.error}`)
   }
 
-  const merged: Record<string, unknown> = Object.create(null)
-  for (let i = 0; i < loaded.chunks.length; i++) {
-    const chunk = loaded.chunks[i]
-    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
-      throw new Error(`Ephemeral archive load incomplete: chunk ${i} is malformed`)
-    }
-    for (const [k, v] of Object.entries(chunk as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
-      merged[k] = v
-    }
-  }
-  return sanitizeEphemeralArchive(merged)
+  const merged = unpackRecordChunks(loaded.chunks, 'Ephemeral archive')
+  // Preserve all persisted entries from staged Phase-1 generations without premature cap eviction on load
+  return sanitizeEphemeralArchive(merged, Infinity)
 }
 
 export async function saveEphemeralArchive(
   orca: { storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>; log: OrcaWorkerApi['log'] },
-  archive: EphemeralSessionArchive
+  archive: EphemeralSessionArchive,
+  options: { maxEntries?: number } = {}
 ): Promise<void> {
   try {
-    const clean = sanitizeEphemeralArchive(archive)
-    const chunks: JsonValue[] = []
-    let current: EphemeralSessionArchive = {}
-    let currentBytes = 2
-
-    for (const [k, v] of Object.entries(clean)) {
-      const strictEntry = toStrictJson(v)
-      const entrySize = Buffer.byteLength(JSON.stringify({ [k]: strictEntry }), 'utf8')
-      if (entrySize > MAX_CACHE_CHUNK_BYTES) {
-        // Skip single oversized archived session so all other entries still persist safely
-        continue
-      }
-      if (currentBytes + entrySize > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
-        chunks.push(current as unknown as JsonValue)
-        current = {}
-        currentBytes = 2
-      }
-      current[k] = strictEntry as unknown as EphemeralSessionArchive[string]
-      currentBytes += entrySize
-    }
-    if (Object.keys(current).length > 0) {
-      chunks.push(current as unknown as JsonValue)
-    }
-
+    // Do NOT apply MAX_EPHEMERAL_ARCHIVE_ENTRIES cap unless explicitly requested (Phase 3);
+    // Phase 1 staged archives may temporarily hold >2000 entries until fileScanCache commits.
+    const clean = sanitizeEphemeralArchive(archive, options.maxEntries ?? Infinity)
+    const chunks = packRecordChunks(clean as Record<string, unknown>)
     await saveChunkedStorage(
       orca.storage,
       STORAGE_KEYS.ephemeralArchiveMeta,
@@ -1042,7 +1194,9 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
         )
       } else {
         try {
-          await saveEphemeralArchive(rt.orca, localRes.preDeleteEphemeralArchive)
+          await saveEphemeralArchive(rt.orca, localRes.preDeleteEphemeralArchive, {
+            maxEntries: Infinity
+          })
           rt.lastKnownEphemeralArchive = localRes.preDeleteEphemeralArchive
         } catch (err) {
           additionsCommitted = false
@@ -1091,7 +1245,9 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
       localRes.ephemeralArchiveDeletionsPending
     ) {
       try {
-        await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive)
+        await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive, {
+          maxEntries: MAX_EPHEMERAL_ARCHIVE_ENTRIES
+        })
         rt.lastKnownEphemeralArchive = localRes.updatedEphemeralArchive
       } catch (err) {
         const msg = `Ephemeral archive cleanup failed (superseded entries remain safely deduplicated): ${err instanceof Error ? err.message : String(err)}`

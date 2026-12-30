@@ -1042,4 +1042,101 @@ describe('Antigravity protobuf decoder & SQLite WAL adapter', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  test('uses linear-space Hirschberg optimal alignment above the DP cell threshold without greedy degradation (R3 P1-1)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-ag-hirschberg-r3-'))
+    try {
+      const convDir = path.join(tmpRoot, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+
+      // Exact reproduced fixture: gen [X(100), 1414 copies of Y(200)] vs steps [1414 copies of Y(200), X(100)]
+      // 1415 x 1415 = 2,002,225 cells (exceeds both 65K small-DP and old 2M greedy fallback thresholds)
+      const dbPath1 = path.join(convDir, 'conv-hirschberg-1414.db')
+      const db1 = new DatabaseSync(dbPath1)
+      db1.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db1.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+
+      const uX = buildUsageBytes({ modelEnum: 1532, uncachedInput: 100 })
+      const uY = buildUsageBytes({ modelEnum: 1532, uncachedInput: 200 })
+      const wrapGen = (u: Uint8Array) =>
+        encodeProtoBytesField(
+          1,
+          Buffer.concat([encodeProtoBytesField(4, u), encodeProtoBytesField(19, 'gemini-4-neon')])
+        )
+      const gX = wrapGen(uX)
+      const gY = wrapGen(uY)
+
+      const countY = 1414
+      const baseSec = 1_798_100_000
+      db1.exec('BEGIN;')
+      const insGen1 = db1.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
+      const insStep1 = db1.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+      insGen1.run(0, gX)
+      for (let i = 0; i < countY; i++) {
+        insGen1.run(i + 1, gY)
+        insStep1.run(i, buildStepMetaBlob(baseSec + i, uY))
+      }
+      insStep1.run(countY, buildStepMetaBlob(baseSec + countY, uX))
+      db1.exec('COMMIT;')
+      db1.close()
+
+      // Also exercise the lenS > lenG split orientation of Hirschberg:
+      // gen [X(100), 200 copies of Y(200)] (201) vs steps [200 copies of Y(200), 200 copies of Z(5), X(100)] (401)
+      // 201 * 401 = 80,601 > 65,536
+      const dbPath2 = path.join(convDir, 'conv-hirschberg-wide.db')
+      const db2 = new DatabaseSync(dbPath2)
+      db2.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db2.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+      const uZ = buildUsageBytes({ modelEnum: 1532, uncachedInput: 5 })
+      db2.exec('BEGIN;')
+      const insGen2 = db2.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
+      const insStep2 = db2.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)')
+      insGen2.run(0, gX)
+      for (let i = 0; i < 200; i++) {
+        insGen2.run(i + 1, gY)
+        insStep2.run(i, buildStepMetaBlob(baseSec + i, uY))
+        insStep2.run(200 + i, buildStepMetaBlob(baseSec + 200 + i, uZ))
+      }
+      insStep2.run(400, buildStepMetaBlob(baseSec + 400, uX))
+      db2.exec('COMMIT;')
+      db2.close()
+
+      const res = await antigravityAdapter.scan({
+        machineId: 'm-hirschberg',
+        platform: 'win32',
+        sources: [
+          {
+            id: 'ag:hirschberg',
+            provider: 'antigravity',
+            path: tmpRoot,
+            label: 'AG',
+            origin: 'orca',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+
+      // Fixture 1: 1414 Ys matched + unmatched gen X(100) + unmatched step X(100) = 1414*200 + 200 = 283,000
+      const recs1 = res.records.filter((r) => r.sessionId === 'conv-hirschberg-1414')
+      assert.equal(recs1.length, countY + 2)
+      assert.equal(
+        recs1.reduce((s, r) => s + r.inputTokens, 0),
+        283_000,
+        'Expected exact ordered optimum 283,000 (not greedy 565,700)'
+      )
+
+      // Fixture 2 (lenS > lenG): 200 Ys matched + gen X(100) + step X(100) + 200 Zs(5) = 40,000 + 200 + 1,000 = 41,200
+      const recs2 = res.records.filter((r) => r.sessionId === 'conv-hirschberg-wide')
+      assert.equal(recs2.length, 402)
+      assert.equal(
+        recs2.reduce((s, r) => s + r.inputTokens, 0),
+        41_200
+      )
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })
