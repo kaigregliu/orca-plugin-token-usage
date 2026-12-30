@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { assert, describe, test } from 'orca/testing'
 import { antigravityAdapter, fileUriToLocalPath } from '../adapters/antigravity.ts'
 import {
@@ -894,6 +896,148 @@ describe('Antigravity protobuf decoder & SQLite WAL adapter', () => {
           writer.close()
         }
       }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('uses optimal ordered DP pairing between anchors so earlier X matches X@1 and allows Y@2 to match (R2 P1-1)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-ag-dp-r2-'))
+    try {
+      const convDir = path.join(tmpRoot, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, 'conv-dp-anchors.db')
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);')
+
+      const baseSec = 1_798_000_000
+      const uA = buildUsageBytes({ modelEnum: 1532, uncachedInput: 1, requestId: 'req-A' })
+      const uB = buildUsageBytes({ modelEnum: 1532, uncachedInput: 2, requestId: 'req-B' })
+      const uX = buildUsageBytes({ modelEnum: 1532, uncachedInput: 100 })
+      const uY = buildUsageBytes({ modelEnum: 1532, uncachedInput: 200 })
+
+      const wrapGen = (usage: Uint8Array) =>
+        encodeProtoBytesField(
+          1,
+          Buffer.concat([encodeProtoBytesField(4, usage), encodeProtoBytesField(19, 'gemini-4-neon')])
+        )
+
+      // gen: [A(1), X(100), Y(200), B(2)]
+      const genList = [uA, uX, uY, uB]
+      genList.forEach((u, idx) => {
+        db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(idx, wrapGen(u))
+      })
+
+      // steps: [A(1), X(100), Y(200), X(100), 4, 5, 6, 7, 8, B(2)]
+      const stepList = [
+        uA,
+        uX,
+        uY,
+        uX,
+        buildUsageBytes({ modelEnum: 1532, uncachedInput: 4 }),
+        buildUsageBytes({ modelEnum: 1532, uncachedInput: 5 }),
+        buildUsageBytes({ modelEnum: 1532, uncachedInput: 6 }),
+        buildUsageBytes({ modelEnum: 1532, uncachedInput: 7 }),
+        buildUsageBytes({ modelEnum: 1532, uncachedInput: 8 }),
+        uB
+      ]
+      stepList.forEach((u, idx) => {
+        db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(
+          idx,
+          buildStepMetaBlob(baseSec + idx * 60, u)
+        )
+      })
+      db.close()
+
+      const res = await antigravityAdapter.scan({
+        machineId: 'm-dp',
+        platform: 'win32',
+        sources: [
+          {
+            id: 'ag:dp',
+            provider: 'antigravity',
+            path: tmpRoot,
+            label: 'AG',
+            origin: 'orca',
+            env: 'native',
+            custom: false,
+            exists: true
+          }
+        ],
+        cache: {}
+      })
+
+      // Optimal pairing matches A@0, X@1, Y@2, B@9 and emits unmatched X@3 + 4..8 once each:
+      // 1 + 100 + 200 + 2 + 100 + (4+5+6+7+8) = 433 (greedy returned 633)
+      assert.equal(res.records.length, 10)
+      const totalInput = res.records.reduce((s, r) => s + r.inputTokens, 0)
+      assert.equal(totalInput, 433)
+
+      const genX = res.records.find((r) => r.dedupKey === 'antigravity:conv-dp-anchors:1')
+      const genY = res.records.find((r) => r.dedupKey === 'antigravity:conv-dp-anchors:2')
+      assert.equal(genX?.timestampMs, (baseSec + 60) * 1000 + 500, 'gen X must match step X@1')
+      assert.equal(genY?.timestampMs, (baseSec + 120) * 1000 + 500, 'gen Y must match step Y@2')
+      assert.ok(
+        res.records.some((r) => r.dedupKey === 'antigravity:conv-dp-anchors:step:3' && r.inputTokens === 100),
+        'Unmatched step X@3 must be emitted once'
+      )
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('withReadOnlySqlite retry backoff timer stays referenced in standalone Node with no other handles (R2 P2-5)', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-sqlite-standalone-r2-'))
+    try {
+      const dbPath = path.join(tmpRoot, 'standalone-race.db')
+      const sqliteModuleUrl = pathToFileURL(
+        path.resolve(process.cwd(), 'src', 'sqlite.ts')
+      ).href
+
+      const childScript = `
+        import { DatabaseSync } from 'node:sqlite';
+        import { withReadOnlySqlite } from ${JSON.stringify(sqliteModuleUrl)};
+
+        const dbPath = ${JSON.stringify(dbPath)};
+        const writer = new DatabaseSync(dbPath);
+        writer.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); PRAGMA wal_checkpoint(TRUNCATE);');
+        writer.prepare('INSERT INTO t (id, v) VALUES (?, ?)').run(1, 'standalone-committed');
+
+        let closed = false;
+        let attempts = 0;
+        const rows = await withReadOnlySqlite(
+          dbPath,
+          (reader) => reader.all('SELECT id, v FROM t'),
+          {
+            onAfterMainCopy: (attempt) => {
+              attempts++;
+              if (attempt === 0 && !closed) {
+                closed = true;
+                writer.close();
+              }
+            }
+          }
+        );
+        console.log(JSON.stringify({ attempts, rows }));
+      `
+
+      const child = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e', childScript],
+        { encoding: 'utf8', timeout: 15_000 }
+      )
+      assert.equal(
+        child.status,
+        0,
+        `Expected exit code 0 (not unsettled top-level await 13), got ${child.status}: stderr=${child.stderr}`
+      )
+      const parsed = JSON.parse(child.stdout.trim()) as {
+        attempts: number
+        rows: { id: number; v: string }[]
+      }
+      assert.equal(parsed.attempts, 2)
+      assert.deepEqual(parsed.rows, [{ id: 1, v: 'standalone-committed' }])
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }

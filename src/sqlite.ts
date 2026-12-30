@@ -141,8 +141,9 @@ function sameWalStamp(a: WalFileStamp, b: WalFileStamp): boolean {
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    if (typeof timer.unref === 'function') timer.unref()
+    // Keep this short awaited backoff timer referenced so standalone Node callers
+    // with no other open handles do not exit with code 13 before the retry fires.
+    setTimeout(resolve, ms)
   })
 }
 

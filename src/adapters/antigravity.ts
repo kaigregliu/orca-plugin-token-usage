@@ -300,105 +300,205 @@ export async function parseAntigravityConversationDb(options: {
       }
     }
 
-    // Pass 2: when at least one side lacks requestId, match one-to-one by canonical usage signature
-    // (excluding field 7 / requestId) constrained by anchor ordering and order/timestamp proximity
+    // Pass 2: exact order-preserving dynamic program within each segment between adjacent
+    // exact-requestId anchors (including virtual start/end bounds).
+    // Maximizes matched (gen, step) cardinality on compatible pairs (same canonicalUsageKey,
+    // at least one side lacking requestId), breaking ties by minimum order/timestamp distance.
+    const rawAnchors: { g: number; s: number }[] = []
     for (let g = 0; g < genTurns.length; g++) {
-      if (genMatchedStep[g] !== null) continue
-      const genTurn = genTurns[g]!
+      const s = genMatchedStep[g]
+      if (s !== null && s !== undefined) {
+        rawAnchors.push({ g, s })
+      }
+    }
 
-      let gPrev: number | undefined
-      let sPrev: number | undefined
-      for (let prev = g - 1; prev >= 0; prev--) {
-        const matched = genMatchedStep[prev]
-        if (matched !== null && matched !== undefined) {
-          gPrev = prev
-          sPrev = matched
-          break
+    // Extract longest strictly increasing anchor subsequence in step index so segments are disjoint
+    // even if concurrent completions caused an occasional out-of-order requestId anchor.
+    const monotonicAnchors: { g: number; s: number }[] = []
+    if (rawAnchors.length > 0) {
+      const lisLen = new Int32Array(rawAnchors.length).fill(1)
+      const lisPrev = new Int32Array(rawAnchors.length).fill(-1)
+      let bestEnd = 0
+      for (let i = 0; i < rawAnchors.length; i++) {
+        const curS = rawAnchors[i]!.s
+        for (let prev = 0; prev < i; prev++) {
+          if (rawAnchors[prev]!.s < curS && lisLen[prev]! + 1 > lisLen[i]!) {
+            lisLen[i] = lisLen[prev]! + 1
+            lisPrev[i] = prev
+          }
+        }
+        if (lisLen[i]! > lisLen[bestEnd]!) {
+          bestEnd = i
+        }
+      }
+      const chain: { g: number; s: number }[] = []
+      for (let idx = bestEnd; idx !== -1; idx = lisPrev[idx]!) {
+        chain.push(rawAnchors[idx]!)
+      }
+      chain.reverse()
+      monotonicAnchors.push(...chain)
+    }
+
+    const segmentBounds: { g: number; s: number }[] = [
+      { g: -1, s: -1 },
+      ...monotonicAnchors,
+      { g: genTurns.length, s: stepTurns.length }
+    ]
+
+    const MAX_DP_CELLS = 2_000_000
+
+    for (let segIdx = 0; segIdx < segmentBounds.length - 1; segIdx++) {
+      const left = segmentBounds[segIdx]!
+      const right = segmentBounds[segIdx + 1]!
+
+      const segGens: number[] = []
+      for (let g = left.g + 1; g < right.g; g++) {
+        if (genMatchedStep[g] === null) segGens.push(g)
+      }
+      const segSteps: number[] = []
+      for (let s = left.s + 1; s < right.s; s++) {
+        if (stepMatchedGen[s] === null) segSteps.push(s)
+      }
+
+      const m = segGens.length
+      const n = segSteps.length
+      if (m === 0 || n === 0) continue
+
+      const leftIsReal = left.g >= 0 && left.s >= 0
+      const rightIsReal = right.g < genTurns.length && right.s < stepTurns.length
+      const leftTs = leftIsReal ? stepTurns[left.s]!.timestampMs : null
+      const rightTs = rightIsReal ? stepTurns[right.s]!.timestampMs : null
+      const tsSpan =
+        leftTs !== null && rightTs !== null && rightTs > leftTs ? rightTs - leftTs : null
+
+      const expectedStepPos = new Float64Array(m)
+      const expectedStepTs = new Float64Array(m)
+      const hasExpectedTs = new Uint8Array(m)
+
+      for (let i = 0; i < m; i++) {
+        const g = segGens[i]!
+        if (leftIsReal && rightIsReal) {
+          const ratio = (g - left.g) / (right.g - left.g)
+          expectedStepPos[i] = left.s + ratio * (right.s - left.s)
+          if (tsSpan !== null && leftTs !== null) {
+            expectedStepTs[i] = leftTs + ratio * tsSpan
+            hasExpectedTs[i] = 1
+          }
+        } else if (leftIsReal) {
+          expectedStepPos[i] = left.s + (g - left.g)
+        } else if (rightIsReal) {
+          expectedStepPos[i] = right.s - (right.g - g)
+        } else {
+          expectedStepPos[i] =
+            genTurns.length > 1
+              ? (g / (genTurns.length - 1)) * Math.max(0, stepTurns.length - 1)
+              : 0
         }
       }
 
-      let gNext: number | undefined
-      let sNext: number | undefined
-      for (let next = g + 1; next < genTurns.length; next++) {
-        const matched = genMatchedStep[next]
-        if (matched !== null && matched !== undefined) {
-          gNext = next
-          sNext = matched
-          break
-        }
+      const isCompatiblePair = (gIdx: number, sIdx: number): boolean => {
+        const genTurn = genTurns[gIdx]!
+        const stepTurn = stepTurns[sIdx]!
+        // Never merge two turns carrying distinct non-empty requestIds
+        if (genTurn.decoded.requestId && stepTurn.decoded.requestId) return false
+        return genTurn.decoded.canonicalUsageKey === stepTurn.decoded.canonicalUsageKey
       }
 
-      let minStepExclusive = -1
-      let maxStepExclusive = stepTurns.length
-      if (sPrev !== undefined && sNext !== undefined) {
-        if (sPrev < sNext) {
-          minStepExclusive = sPrev
-          maxStepExclusive = sNext
-        }
-      } else if (sPrev !== undefined) {
-        minStepExclusive = sPrev
-      } else if (sNext !== undefined) {
-        maxStepExclusive = sNext
+      const computePairCost = (segI: number, sIdx: number): number => {
+        const indexDist = Math.abs(sIdx - expectedStepPos[segI]!)
+        const stepTs = stepTurns[sIdx]!.timestampMs
+        const tsPenalty =
+          hasExpectedTs[segI] === 1 && tsSpan !== null && stepTs !== null
+            ? (Math.abs(stepTs - expectedStepTs[segI]!) / tsSpan) * 1e-3
+            : 0
+        return indexDist + tsPenalty + sIdx * 1e-9
       }
 
-      let expectedS: number
-      let expectedTs: number | null = null
-      if (
-        gPrev !== undefined &&
-        gNext !== undefined &&
-        sPrev !== undefined &&
-        sNext !== undefined &&
-        sPrev < sNext
-      ) {
-        const ratio = (g - gPrev) / (gNext - gPrev)
-        expectedS = sPrev + ratio * (sNext - sPrev)
-        const prevTs = stepTurns[sPrev]!.timestampMs
-        const nextTs = stepTurns[sNext]!.timestampMs
-        if (prevTs !== null && nextTs !== null) {
-          expectedTs = prevTs + ratio * (nextTs - prevTs)
+      if (m * n <= MAX_DP_CELLS) {
+        const width = n + 1
+        const totalCells = (m + 1) * width
+        const dpCount = new Int32Array(totalCells)
+        const dpCost = new Float64Array(totalCells)
+        const choice = new Uint8Array(totalCells) // 1 = skip gen, 2 = skip step, 3 = match
+
+        for (let i = 1; i <= m; i++) {
+          const g = segGens[i - 1]!
+          const rowOff = i * width
+          const prevRowOff = (i - 1) * width
+
+          for (let j = 1; j <= n; j++) {
+            const s = segSteps[j - 1]!
+
+            // Option 1: leave gen[i-1] unmatched
+            let bestCount = dpCount[prevRowOff + j]!
+            let bestCost = dpCost[prevRowOff + j]!
+            let bestChoice = 1
+
+            // Option 2: leave step[j-1] unmatched
+            const skipStepCount = dpCount[rowOff + j - 1]!
+            const skipStepCost = dpCost[rowOff + j - 1]!
+            if (
+              skipStepCount > bestCount ||
+              (skipStepCount === bestCount && skipStepCost < bestCost)
+            ) {
+              bestCount = skipStepCount
+              bestCost = skipStepCost
+              bestChoice = 2
+            }
+
+            // Option 3: match (gen[i-1], step[j-1]) if compatible
+            if (isCompatiblePair(g, s)) {
+              const matchCount = dpCount[prevRowOff + j - 1]! + 1
+              const matchCost = dpCost[prevRowOff + j - 1]! + computePairCost(i - 1, s)
+              if (
+                matchCount > bestCount ||
+                (matchCount === bestCount && matchCost < bestCost)
+              ) {
+                bestCount = matchCount
+                bestCost = matchCost
+                bestChoice = 3
+              }
+            }
+
+            dpCount[rowOff + j] = bestCount
+            dpCost[rowOff + j] = bestCost
+            choice[rowOff + j] = bestChoice
+          }
         }
-      } else if (gPrev !== undefined && sPrev !== undefined) {
-        expectedS = sPrev + (g - gPrev)
-      } else if (gNext !== undefined && sNext !== undefined) {
-        expectedS = sNext - (gNext - g)
+
+        // Backtrack optimal order-preserving pairing
+        let i = m
+        let j = n
+        while (i > 0 && j > 0) {
+          const ch = choice[i * width + j]!
+          if (ch === 3) {
+            const g = segGens[i - 1]!
+            const s = segSteps[j - 1]!
+            genMatchedStep[g] = s
+            stepMatchedGen[s] = g
+            i--
+            j--
+          } else if (ch === 1) {
+            i--
+          } else {
+            j--
+          }
+        }
       } else {
-        expectedS =
-          genTurns.length > 1
-            ? (g / (genTurns.length - 1)) * Math.max(0, stepTurns.length - 1)
-            : 0
-      }
-
-      let bestS = -1
-      let bestIndexDist = Infinity
-      let bestTsDist = Infinity
-
-      for (let s = minStepExclusive + 1; s < maxStepExclusive; s++) {
-        if (stepMatchedGen[s] !== null) continue
-        const stepTurn = stepTurns[s]!
-
-        // Never merge two turns that carry distinct non-empty requestIds
-        if (genTurn.decoded.requestId && stepTurn.decoded.requestId) continue
-        if (genTurn.decoded.canonicalUsageKey !== stepTurn.decoded.canonicalUsageKey) continue
-
-        const indexDist = Math.abs(s - expectedS)
-        const tsDist =
-          expectedTs !== null && stepTurn.timestampMs !== null
-            ? Math.abs(stepTurn.timestampMs - expectedTs)
-            : 0
-
-        if (
-          indexDist < bestIndexDist ||
-          (indexDist === bestIndexDist && tsDist < bestTsDist)
-        ) {
-          bestS = s
-          bestIndexDist = indexDist
-          bestTsDist = tsDist
+        // Fallback for extreme segment sizes (>2M DP cells): monotonic earliest compatible match
+        let nextMinJ = 0
+        for (let i = 0; i < m; i++) {
+          const g = segGens[i]!
+          for (let j = nextMinJ; j < n; j++) {
+            const s = segSteps[j]!
+            if (isCompatiblePair(g, s)) {
+              genMatchedStep[g] = s
+              stepMatchedGen[s] = g
+              nextMinJ = j + 1
+              break
+            }
+          }
         }
-      }
-
-      if (bestS !== -1) {
-        genMatchedStep[g] = bestS
-        stepMatchedGen[bestS] = g
       }
     }
 
@@ -524,6 +624,24 @@ function listConversationDbs(sourcePath: string): string[] {
         dirName !== 'brain' && dirName !== 'node_modules' && dirName !== '.git'
     }
   )
+}
+
+function bucketsCoverage(buckets: readonly AggregatedBucket[]): {
+  totalTokens: number
+  turns: number
+} {
+  let totalTokens = 0
+  let turns = 0
+  for (const b of buckets) {
+    totalTokens +=
+      b.inputTokens +
+      b.cacheReadTokens +
+      b.cacheWriteTokens +
+      b.outputTokens +
+      b.reasoningTokens
+    turns += b.turns
+  }
+  return { totalTokens, turns }
 }
 
 function summaryMetaFingerprint(meta: ConversationSummaryMeta | undefined): string {
@@ -769,6 +887,28 @@ export const antigravityAdapter: UsageAdapter = {
           summary,
           fallbackTimestampMs: stat.mtimeMs
         })
+        const freshBuckets = recordsToCompactBuckets(parsed.records, { splitBySession: true })
+
+        // Protect ephemeral Orca sessions from same-path partial or empty DB downgrades
+        if (origin === 'orca' && cached && cached.buckets.length > 0) {
+          const freshCov = bucketsCoverage(freshBuckets)
+          const cachedCov = bucketsCoverage(cached.buckets)
+          if (freshCov.totalTokens < cachedCov.totalTokens || freshCov.turns < cachedCov.turns) {
+            replayCached(cached, conversationId)
+            updatedCacheEntries[cacheKey] = {
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              walMtimeMs,
+              walSize,
+              auxFingerprint: perConvSummaryFp,
+              sessionCount: cached.sessionCount,
+              buckets: cached.buckets,
+              warnings: cached.warnings
+            }
+            continue
+          }
+        }
+
         allRecords.push(...parsed.records)
         if (parsed.records.length > 0) seenSessionIds.add(conversationId)
         for (const w of parsed.warnings) {
@@ -781,7 +921,7 @@ export const antigravityAdapter: UsageAdapter = {
           walSize,
           auxFingerprint: perConvSummaryFp,
           sessionCount: parsed.records.length > 0 ? 1 : 0,
-          buckets: recordsToCompactBuckets(parsed.records, { splitBySession: true }),
+          buckets: freshBuckets,
           warnings: parsed.warnings
         }
       } catch (err) {

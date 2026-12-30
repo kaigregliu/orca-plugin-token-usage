@@ -1766,4 +1766,500 @@ describe('Token Usage Orca Worker integration', () => {
     assert.equal(snap.projects.find((p) => p.projectName === '__proto__')?.totalTokens, 3500)
     assert.equal(snap.projects.find((p) => p.projectName === 'constructor')?.totalTokens, 500)
   })
+
+  test('rejects incomplete fileScanCache chunk reads without truncating persisted cache, commits archive in two phases around saveFileCache, and protects same-path partial/empty ephemeral DBs (R2 P1-2, P1-3, P1-4)', async () => {
+    // --- R2 P1-2: Multi-chunk fileScanCache chunk 0 read failure rejects & refuses destructive overwrite ---
+    const cacheMem = new Map<string, unknown>()
+    const makeCacheOrca = (opts?: { failGetKey?: string; failSetKey?: string }) => ({
+      storage: {
+        async get(k: string) {
+          if (opts?.failGetKey && k === opts.failGetKey) {
+            throw new Error(`injected-cache-read-fail:${k}`)
+          }
+          return (cacheMem.get(k) ?? null) as never
+        },
+        async set(k: string, v: unknown) {
+          if (opts?.failSetKey && k === opts.failSetKey) {
+            throw new Error(`injected-cache-write-fail:${k}`)
+          }
+          assertStrictJson(v, `cacheStore.set(${k})`)
+          cacheMem.set(k, v)
+        },
+        async delete(k: string) {
+          cacheMem.delete(k)
+        }
+      },
+      log() {}
+    })
+
+    const bigFileCache: Record<string, {
+      mtimeMs: number
+      size: number
+      sessionCount: number
+      buckets: AggregatedBucket[]
+      warnings: string[]
+    }> = {}
+    for (let i = 0; i < 600; i++) {
+      bigFileCache[`antigravity::orca::native::/tmp/hash-${i}/conversations/conv-${i}.db`] = {
+        mtimeMs: 1_798_500_000_000 + i,
+        size: 4096 + i,
+        sessionCount: 1,
+        buckets: [
+          {
+            day: '2026-12-30',
+            hour: i % 24,
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            origin: 'orca',
+            env: 'native',
+            isSubagent: false,
+            projectName: `proj-${i}`,
+            granularity: 'turn',
+            inputTokens: 100 + i,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            turns: 1,
+            sessionIds: [`conv-${i}`],
+            firstTimestampMs: 1_798_500_000_000 + i,
+            lastTimestampMs: 1_798_500_000_500 + i
+          }
+        ],
+        warnings: []
+      }
+    }
+
+    await workerMain.saveFileCache(makeCacheOrca() as never, bigFileCache)
+    const cacheGen1Keys = [...cacheMem.keys()].filter((k) => k.startsWith('fileScanCacheChunk:v2:1:'))
+    assert.ok(cacheGen1Keys.length >= 2, `Expected multi-chunk fileScanCache, got ${cacheGen1Keys.length}`)
+
+    // Direct loadFileCache rejects when chunk 0 read fails
+    let cacheLoadErr: Error | null = null
+    try {
+      await workerMain.loadFileCache(
+        makeCacheOrca({ failGetKey: 'fileScanCacheChunk:v2:1:0' }) as never
+      )
+    } catch (err) {
+      cacheLoadErr = err as Error
+    }
+    assert.ok(cacheLoadErr !== null, 'loadFileCache must throw on chunk 0 read failure')
+    assert.ok(cacheLoadErr!.message.includes('incomplete'))
+
+    // Direct saveFileCache propagates write errors (never swallows) and cleans partial gen-2 chunks
+    let cacheWriteErr: Error | null = null
+    try {
+      await workerMain.saveFileCache(
+        makeCacheOrca({ failSetKey: 'fileScanCacheChunk:v2:2:1' }) as never,
+        bigFileCache
+      )
+    } catch (err) {
+      cacheWriteErr = err as Error
+    }
+    assert.ok(cacheWriteErr !== null, 'saveFileCache must propagate write errors')
+    assert.equal(
+      [...cacheMem.keys()].filter((k) => k.startsWith('fileScanCacheChunk:v2:2:')).length,
+      0,
+      'Failed gen-2 fileScanCache chunks must be cleaned up'
+    )
+
+    // Mounted worker with multi-chunk fileScanCache + chunk 0 read failure + disabled Antigravity must NOT truncate persisted cache
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tu-r2-p1-'))
+    const envBackup = {
+      ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      APPDATA: process.env.APPDATA
+    }
+
+    const writeAgyTokensDb = (dir: string, convId: string, tokenValues: number[]) => {
+      const convDir = path.join(dir, 'conversations')
+      fs.mkdirSync(convDir, { recursive: true })
+      const dbPath = path.join(convDir, `${convId}.db`)
+      if (fs.existsSync(dbPath)) fs.rmSync(dbPath, { force: true })
+      if (fs.existsSync(`${dbPath}-wal`)) fs.rmSync(`${dbPath}-wal`, { force: true })
+      if (fs.existsSync(`${dbPath}-shm`)) fs.rmSync(`${dbPath}-shm`, { force: true })
+      const db = new DatabaseSync(dbPath)
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+      tokenValues.forEach((tok, idx) => {
+        const usage = Buffer.concat([
+          encodeProtoVarintField(1, 1532),
+          encodeProtoVarintField(2, tok),
+          encodeProtoBytesField(7, `req-${convId}-${idx}`)
+        ])
+        const f1 = Buffer.concat([
+          encodeProtoBytesField(4, usage),
+          encodeProtoBytesField(19, 'gemini-4-neon')
+        ])
+        db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(idx, encodeProtoBytesField(1, f1))
+      })
+      db.close()
+      return dbPath
+    }
+
+    try {
+      const isolatedHome = path.join(tmpRoot, 'home')
+      const isolatedUserData = path.join(tmpRoot, 'orca-data')
+      fs.mkdirSync(isolatedHome, { recursive: true })
+      process.env.ORCA_USER_DATA_PATH = isolatedUserData
+      process.env.HOME = isolatedHome
+      process.env.USERPROFILE = isolatedHome
+      process.env.APPDATA = path.join(isolatedHome, 'AppData', 'Roaming')
+
+      // Part A: Disabled scan after chunk 0 fileScanCache read failure must NOT overwrite/truncate persisted 600-entry cache
+      const backingA = new Map<string, unknown>(cacheMem)
+      const metaBeforeDisabled = JSON.stringify(backingA.get('fileScanCacheMeta:v2'))
+      let failChunk0Read = true
+      const hostA = mockHost({
+        settings: {
+          machineAlias: 'Cache Safety Rig',
+          enableAntigravity: false,
+          enableCodex: false,
+          enableKimi: false,
+          enableClaude: false,
+          disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 3600,
+          customPathsJson: '[]',
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeersJson: '[]'
+        },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'agent.listSessions': { sessions: [], truncated: false },
+          'storage.get': (params: { key: string }) => {
+            if (failChunk0Read && params.key === 'fileScanCacheChunk:v2:1:0') {
+              throw new Error('injected-filecache-chunk0-read-fail')
+            }
+            return { value: (backingA.get(params.key) ?? null) as never }
+          },
+          'storage.set': (params: { key: string; value: unknown }) => {
+            backingA.set(params.key, params.value)
+            return { ok: true }
+          },
+          'storage.delete': (params: { key: string }) => {
+            backingA.delete(params.key)
+            return { ok: true }
+          },
+          'storage.keys': () => ({ keys: [...backingA.keys()] })
+        }
+      })
+
+      const workerA = await mountWorker(workerMain, { host: hostA })
+      try {
+        await workerA.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        assert.equal(
+          JSON.stringify(backingA.get('fileScanCacheMeta:v2')),
+          metaBeforeDisabled,
+          'Persisted multi-chunk fileScanCache must NOT be overwritten/truncated when chunk 0 read failed'
+        )
+        failChunk0Read = false
+        const reloadedCache = await workerMain.loadFileCache({
+          storage: {
+            async get(k: string) {
+              return (backingA.get(k) ?? null) as never
+            }
+          }
+        })
+        assert.equal(Object.keys(reloadedCache).length, 600)
+      } finally {
+        await workerA.deactivate()
+      }
+
+      // --- R2 P1-3: Two-phase archive commit around saveFileCache ---
+      // Archived 100 + live 120 + injected fileScanCache write failure -> archive 100 NOT deleted -> DB deleted -> still retains 100!
+      const hashTwoPhase = path.join(isolatedUserData, 'agy-sessions', 'twophase01')
+      writeAgyTokensDb(hashTwoPhase, 'conv-two-phase', [100])
+
+      const backingB = new Map<string, unknown>()
+      let failFileCacheWrites = false
+      let failArchiveDeleteWrites = false
+      const hostB = mockHost({
+        settings: {
+          machineAlias: 'TwoPhase Rig',
+          enableAntigravity: true,
+          enableCodex: false,
+          enableKimi: false,
+          enableClaude: false,
+          disabledProvidersJson: ALL_NEW_PROVIDERS_DISABLED_JSON,
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 3600,
+          customPathsJson: '[]',
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeersJson: '[]'
+        },
+        results: {
+          'project.list': { projects: [], truncated: false },
+          'workspace.list': { workspaces: [], truncated: false },
+          'agent.listSessions': { sessions: [], truncated: false },
+          'storage.get': (params: { key: string }) => ({
+            value: (backingB.get(params.key) ?? null) as never
+          }),
+          'storage.set': (params: { key: string; value: unknown }) => {
+            if (failFileCacheWrites && params.key.startsWith('fileScanCache')) {
+              throw new Error(`injected-filecache-write-fail:${params.key}`)
+            }
+            if (failArchiveDeleteWrites && params.key.startsWith('ephemeralArchive')) {
+              throw new Error(`injected-archive-delete-fail:${params.key}`)
+            }
+            assertStrictJson(params.value, `backingB.set(${params.key})`)
+            backingB.set(params.key, params.value)
+            return { ok: true }
+          },
+          'storage.delete': (params: { key: string }) => {
+            backingB.delete(params.key)
+            return { ok: true }
+          },
+          'storage.keys': () => ({ keys: [...backingB.keys()] })
+        }
+      })
+
+      const workerB = await mountWorker(workerMain, { host: hostB })
+      try {
+        // 1. Live 100 scanned -> delete dir -> archived 100 durably on storage
+        const s1 = await workerB.request('usage.getDashboard', { range: 'all' })
+        assert.equal(s1.kpis.totalTokens, 100)
+        fs.rmSync(hashTwoPhase, { recursive: true, force: true })
+        const s2 = await workerB.request('usage.refresh', { forceFull: false, query: { range: 'all' } })
+        assert.equal(s2.kpis.totalTokens, 100)
+
+        const archivedBeforeReappear = await workerMain.loadEphemeralArchive({
+          storage: {
+            async get(k: string) {
+              return (backingB.get(k) ?? null) as never
+            }
+          }
+        })
+        assert.ok(archivedBeforeReappear['conv-two-phase'], 'conv-two-phase (100) must be archived')
+
+        // 2. Reappear fuller live 120 while fileScanCache writes FAIL -> archive 100 MUST NOT be deleted!
+        writeAgyTokensDb(hashTwoPhase, 'conv-two-phase', [120])
+        failFileCacheWrites = true
+        const sLiveFailCache = await workerB.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(sLiveFailCache.kpis.totalTokens, 120)
+        assert.ok(
+          workerB.logs.some((l) => l.includes('Failed to persist file cache')),
+          'saveFileCache failure must propagate and be logged'
+        )
+        const archiveStillIntact = await workerMain.loadEphemeralArchive({
+          storage: {
+            async get(k: string) {
+              return (backingB.get(k) ?? null) as never
+            }
+          }
+        })
+        assert.ok(
+          archiveStillIntact['conv-two-phase'],
+          'Archived 100 must NOT be deleted when fileScanCache save fails'
+        )
+
+        // 3. Delete live 120 DB immediately (without fileScanCache ever having saved 120) -> MUST retain archived 100, NOT 0!
+        failFileCacheWrites = false
+        fs.rmSync(hashTwoPhase, { recursive: true, force: true })
+        const sAfterDelete = await workerB.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(
+          sAfterDelete.kpis.totalTokens,
+          100,
+          'Deleting live 120 after failed fileScanCache save must retain archived 100 (not 0)'
+        )
+
+        // 4. Also verify Step 3 failure safety: fileScanCache saves 120, Phase 3 archive delete fails -> single 120 emitted (no double-count)
+        writeAgyTokensDb(hashTwoPhase, 'conv-two-phase', [120])
+        failArchiveDeleteWrites = true
+        const sStep3Fail = await workerB.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(sStep3Fail.kpis.totalTokens, 120)
+        failArchiveDeleteWrites = false
+        const sStep3Next = await workerB.request('usage.refresh', {
+          forceFull: false,
+          query: { range: 'all' }
+        })
+        assert.equal(sStep3Next.kpis.totalTokens, 120)
+      } finally {
+        await workerB.deactivate()
+      }
+
+      // --- R2 P1-4: Same-path partial (100 -> 50) and empty (100 -> 0) ephemeral DB coverage protection ---
+      const baseSettings: PluginSettingsState = {
+        machineAlias: 'SamePath Rig',
+        enableAntigravity: true,
+        enableCodex: false,
+        enableKimi: false,
+        enableClaude: false,
+        disabledProviders: [],
+        enableWslScan: false,
+        showCostEstimates: false,
+        showCostInStatusBar: false,
+        refreshIntervalSec: 300,
+        customPaths: [],
+        peerServerEnabled: false,
+        peerServerHost: '127.0.0.1',
+        peerServerPort: 17831,
+        remotePeers: []
+      }
+      const sumTokens = (buckets: AggregatedBucket[]) =>
+        buckets.reduce(
+          (s, b) =>
+            s + b.inputTokens + b.cacheReadTokens + b.cacheWriteTokens + b.outputTokens + b.reasoningTokens,
+          0
+        )
+
+      // Case 1: Same-path partial rewrite (100 -> 50) then deleted -> stays 100 throughout
+      const hashPartial = path.join(tmpRoot, 'agy-sessions', 'samepath-partial')
+      const partialDbPath = writeAgyTokensDb(hashPartial, 'conv-samepath-partial', [100])
+      const partialSources = () => [
+        {
+          id: 'ag:orca:partial',
+          provider: 'antigravity' as const,
+          path: hashPartial,
+          label: 'Orca AGY Partial',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(hashPartial)
+        }
+      ]
+      const p1 = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths: partialSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(p1.buckets), 100)
+
+      // Rewrite same path with strictly fewer tokens (50) and advance mtime to force cache miss
+      writeAgyTokensDb(hashPartial, 'conv-samepath-partial', [50])
+      const future1 = new Date(Date.now() + 5000)
+      fs.utimesSync(partialDbPath, future1, future1)
+
+      const p2Inc = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: p1.updatedCache,
+        ephemeralArchive: p1.updatedEphemeralArchive,
+        discoveredPaths: partialSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(p2Inc.buckets), 100, 'Incremental scan must not downgrade same-path 100 -> 50')
+
+      const p2Full = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        previousCacheForArchive: p2Inc.updatedCache,
+        ephemeralArchive: p2Inc.updatedEphemeralArchive,
+        discoveredPaths: partialSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(p2Full.buckets), 100, 'Full Rescan must not downgrade same-path 100 -> 50')
+
+      fs.rmSync(hashPartial, { recursive: true, force: true })
+      const p3Del = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: p2Full.updatedCache,
+        ephemeralArchive: p2Full.updatedEphemeralArchive,
+        discoveredPaths: partialSources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(p3Del.buckets), 100, 'Deleted same-path partial DB must archive and retain 100')
+      assert.ok(p3Del.updatedEphemeralArchive['conv-samepath-partial'])
+      assert.equal(sumTokens(p3Del.updatedEphemeralArchive['conv-samepath-partial']!.buckets), 100)
+
+      // Case 2: Same-path emptied to 0 tokens (empty DB), then deleted -> stays 100 throughout
+      const hashEmpty = path.join(tmpRoot, 'agy-sessions', 'samepath-empty')
+      const emptyDbPath = writeAgyTokensDb(hashEmpty, 'conv-samepath-empty', [100])
+      const emptySources = () => [
+        {
+          id: 'ag:orca:empty',
+          provider: 'antigravity' as const,
+          path: hashEmpty,
+          label: 'Orca AGY Empty',
+          origin: 'orca' as const,
+          env: 'native',
+          custom: false,
+          exists: fs.existsSync(hashEmpty)
+        }
+      ]
+      const e1 = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        discoveredPaths: emptySources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(e1.buckets), 100)
+
+      // Rewrite same path with empty tables (0 tokens)
+      writeAgyTokensDb(hashEmpty, 'conv-samepath-empty', [])
+      const future2 = new Date(Date.now() + 10000)
+      fs.utimesSync(emptyDbPath, future2, future2)
+
+      const e2Inc = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: e1.updatedCache,
+        ephemeralArchive: e1.updatedEphemeralArchive,
+        discoveredPaths: emptySources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(e2Inc.buckets), 100, 'Incremental scan must not downgrade same-path 100 -> 0')
+
+      const e2Full = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: {},
+        previousCacheForArchive: e2Inc.updatedCache,
+        ephemeralArchive: e2Inc.updatedEphemeralArchive,
+        discoveredPaths: emptySources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(e2Full.buckets), 100, 'Full Rescan must not downgrade same-path 100 -> 0')
+
+      fs.rmSync(hashEmpty, { recursive: true, force: true })
+      const e3Del = await runLocalScan({
+        machineId: 'm-sp',
+        platform: process.platform,
+        settings: baseSettings,
+        cache: e2Full.updatedCache,
+        ephemeralArchive: e2Full.updatedEphemeralArchive,
+        discoveredPaths: emptySources(),
+        adapters: [antigravityAdapter]
+      })
+      assert.equal(sumTokens(e3Del.buckets), 100, 'Deleted emptied same-path DB must archive and retain 100')
+      assert.ok(e3Del.updatedEphemeralArchive['conv-samepath-empty'])
+      assert.equal(sumTokens(e3Del.updatedEphemeralArchive['conv-samepath-empty']!.buckets), 100)
+    } finally {
+      for (const [k, v] of Object.entries(envBackup)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

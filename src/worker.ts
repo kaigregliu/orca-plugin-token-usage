@@ -83,6 +83,7 @@ interface WorkerRuntime {
   settings: PluginSettingsState
   pricing: PricingTable
   localBuckets: AggregatedBucket[]
+  lastKnownFileCache: FileScanCache
   lastKnownEphemeralArchive: EphemeralSessionArchive
   sources: SourceStatus[]
   peerStatuses: PeerStatus[]
@@ -392,27 +393,37 @@ async function saveChunkedStorage(
   }
 }
 
-async function loadFileCache(orca: OrcaWorkerApi): Promise<FileScanCache> {
+export async function loadFileCache(
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get'> }
+): Promise<FileScanCache> {
+  const loaded = await loadChunkedStorage(
+    orca.storage,
+    STORAGE_KEYS.fileCacheMeta,
+    STORAGE_KEYS.fileCacheChunkPrefix
+  )
+  if (loaded.status === 'missing') return {}
+  if (loaded.status === 'incomplete') {
+    throw new Error(`File scan cache load incomplete: ${loaded.error}`)
+  }
+
   const merged: FileScanCache = {}
-  try {
-    const loaded = await loadChunkedStorage(
-      orca.storage,
-      STORAGE_KEYS.fileCacheMeta,
-      STORAGE_KEYS.fileCacheChunkPrefix
-    )
-    if (loaded.status === 'missing') return merged
-    for (const chunk of loaded.chunks) {
-      if (chunk && typeof chunk === 'object' && !Array.isArray(chunk)) {
-        Object.assign(merged, chunk as unknown as FileScanCache)
-      }
+  for (let i = 0; i < loaded.chunks.length; i++) {
+    const chunk = loaded.chunks[i]
+    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
+      throw new Error(`File scan cache load incomplete: chunk ${i} is malformed`)
     }
-  } catch {
-    // Corrupted or empty cache
+    for (const [k, v] of Object.entries(chunk as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue
+      merged[k] = v as FileScanCache[string]
+    }
   }
   return merged
 }
 
-async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise<void> {
+export async function saveFileCache(
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>; log: OrcaWorkerApi['log'] },
+  cache: FileScanCache
+): Promise<void> {
   try {
     const chunks: JsonValue[] = []
     let current: FileScanCache = {}
@@ -445,14 +456,15 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
     )
   } catch (err) {
     safeLog(
-      orca,
+      orca as OrcaWorkerApi,
       `[storage] Failed to persist file cache: ${err instanceof Error ? err.message : String(err)}`
     )
+    throw err
   }
 }
 
 export async function loadEphemeralArchive(
-  orca: Pick<OrcaWorkerApi, 'storage'>
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get'> }
 ): Promise<EphemeralSessionArchive> {
   const loaded = await loadChunkedStorage(
     orca.storage,
@@ -479,7 +491,7 @@ export async function loadEphemeralArchive(
 }
 
 export async function saveEphemeralArchive(
-  orca: Pick<OrcaWorkerApi, 'storage' | 'log'>,
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>; log: OrcaWorkerApi['log'] },
   archive: EphemeralSessionArchive
 ): Promise<void> {
   try {
@@ -978,9 +990,21 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
   const settingsSnapshot = rt.settings
 
   try {
-    const existingCache = await loadFileCache(rt.orca)
+    const storageWarnings: string[] = []
+    let fileCacheLoadOk = true
+    let existingCache: FileScanCache = {}
+    try {
+      existingCache = await loadFileCache(rt.orca)
+      rt.lastKnownFileCache = existingCache
+    } catch (err) {
+      fileCacheLoadOk = false
+      existingCache = rt.lastKnownFileCache
+      const msg = `File scan cache load incomplete (refusing destructive overwrite): ${err instanceof Error ? err.message : String(err)}`
+      storageWarnings.push(msg)
+      safeLog(rt.orca, `[storage] ${msg}`)
+    }
+
     let archiveLoadOk = true
-    let archiveWarning: string | null = null
     let existingArchive: EphemeralSessionArchive = {}
     try {
       existingArchive = await loadEphemeralArchive(rt.orca)
@@ -988,8 +1012,9 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
     } catch (err) {
       archiveLoadOk = false
       existingArchive = rt.lastKnownEphemeralArchive
-      archiveWarning = `Ephemeral archive load incomplete (refusing destructive overwrite): ${err instanceof Error ? err.message : String(err)}`
-      safeLog(rt.orca, `[storage] ${archiveWarning}`)
+      const msg = `Ephemeral archive load incomplete (refusing destructive overwrite): ${err instanceof Error ? err.message : String(err)}`
+      storageWarnings.push(msg)
+      safeLog(rt.orca, `[storage] ${msg}`)
     }
 
     const localRes = await runLocalScan({
@@ -1005,44 +1030,84 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
       return
     }
 
-    // Durable commit ordering: commit updated archive BEFORE pruning vanished sessions from fileScanCache.
-    // If archive load was incomplete or archive commit fails, never overwrite archive and keep vanished
-    // antigravity::orca::* cache entries in fileScanCache so no session is silently lost.
-    let archiveCommitted = archiveLoadOk
-    if (localRes.ephemeralArchiveChanged) {
+    // Crash-consistent 3-phase commit ordering:
+    // Phase 1: Durably commit archive ADDITIONS/PROMOTIONS FIRST (retaining any superseded entries).
+    let additionsCommitted = archiveLoadOk
+    if (localRes.ephemeralArchiveAdditionsChanged) {
       if (!archiveLoadOk) {
-        archiveCommitted = false
+        additionsCommitted = false
         safeLog(
           rt.orca,
           '[storage] Skipped ephemeral archive save after incomplete load; preserving vanished session cache entries.'
         )
       } else {
         try {
-          await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive)
-          rt.lastKnownEphemeralArchive = localRes.updatedEphemeralArchive
+          await saveEphemeralArchive(rt.orca, localRes.preDeleteEphemeralArchive)
+          rt.lastKnownEphemeralArchive = localRes.preDeleteEphemeralArchive
         } catch (err) {
-          archiveCommitted = false
-          archiveWarning = `Ephemeral archive write failed (preserving vanished session cache entries): ${err instanceof Error ? err.message : String(err)}`
-          safeLog(rt.orca, `[storage] ${archiveWarning}`)
+          additionsCommitted = false
+          const msg = `Ephemeral archive write failed (preserving vanished session cache entries): ${err instanceof Error ? err.message : String(err)}`
+          storageWarnings.push(msg)
+          safeLog(rt.orca, `[storage] ${msg}`)
         }
       }
     }
 
-    let cacheToSave = localRes.updatedCache
-    if (!archiveCommitted) {
-      cacheToSave = { ...localRes.updatedCache }
-      for (const [key, entry] of Object.entries(existingCache)) {
-        if (isEphemeralAntigravityCacheKey(key) && !(key in cacheToSave)) {
-          cacheToSave[key] = entry
+    // Phase 2: Commit fileScanCache (ONLY if initial cache load was complete) and propagate write errors.
+    let fileCacheCommitted = false
+    if (!fileCacheLoadOk) {
+      safeLog(
+        rt.orca,
+        '[storage] Skipped file scan cache save after incomplete load to prevent destructive truncation.'
+      )
+    } else {
+      let cacheToSave = localRes.updatedCache
+      if (!additionsCommitted) {
+        cacheToSave = { ...localRes.updatedCache }
+        for (const [key, entry] of Object.entries(existingCache)) {
+          if (isEphemeralAntigravityCacheKey(key) && !(key in cacheToSave)) {
+            cacheToSave[key] = entry
+          }
         }
       }
+      try {
+        await saveFileCache(rt.orca, cacheToSave)
+        rt.lastKnownFileCache = cacheToSave
+        fileCacheCommitted = true
+      } catch (err) {
+        fileCacheCommitted = false
+        const msg = `File scan cache write failed (preserving archived sessions): ${err instanceof Error ? err.message : String(err)}`
+        storageWarnings.push(msg)
+        safeLog(rt.orca, `[storage] ${msg}`)
+      }
     }
-    await saveFileCache(rt.orca, cacheToSave)
 
-    if (archiveWarning) {
+    // Phase 3: ONLY after fileScanCache succeeds (and archive load/additions succeeded),
+    // commit archive DELETIONS/EVICTIONS for entries superseded by the persisted live scan.
+    if (
+      fileCacheCommitted &&
+      archiveLoadOk &&
+      additionsCommitted &&
+      localRes.ephemeralArchiveDeletionsPending
+    ) {
+      try {
+        await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive)
+        rt.lastKnownEphemeralArchive = localRes.updatedEphemeralArchive
+      } catch (err) {
+        const msg = `Ephemeral archive cleanup failed (superseded entries remain safely deduplicated): ${err instanceof Error ? err.message : String(err)}`
+        storageWarnings.push(msg)
+        safeLog(rt.orca, `[storage] ${msg}`)
+      }
+    }
+
+    if (storageWarnings.length > 0) {
       const agSource = localRes.sources.find((s) => s.provider === 'antigravity')
-      if (agSource && !agSource.warnings.includes(archiveWarning)) {
-        agSource.warnings.push(archiveWarning)
+      if (agSource) {
+        for (const w of storageWarnings) {
+          if (!agSource.warnings.includes(w)) {
+            agSource.warnings.push(w)
+          }
+        }
       }
     }
 
@@ -1473,6 +1538,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     settings,
     pricing,
     localBuckets: [],
+    lastKnownFileCache: {},
     lastKnownEphemeralArchive: {},
     sources: [],
     peerStatuses: [],
