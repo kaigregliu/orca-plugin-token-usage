@@ -22,7 +22,18 @@ export const LOCAL_PROVIDER_IDS = [
 export const PROVIDER_IDS = [...LOCAL_PROVIDER_IDS, 'orca'] as const
 
 export type LocalProviderId = (typeof LOCAL_PROVIDER_IDS)[number]
-export type ProviderId = (typeof PROVIDER_IDS)[number]
+export type KnownProviderId = (typeof PROVIDER_IDS)[number]
+export type ProviderId = KnownProviderId | (string & {})
+
+const SAFE_REMOTE_PROVIDER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const FORBIDDEN_PROVIDER_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty'
+])
 
 export type LegacyProviderSettingKey =
   | 'enableAntigravity'
@@ -145,17 +156,24 @@ export const VALID_LOCAL_PROVIDERS: ReadonlySet<LocalProviderId> = new Set<Local
   LOCAL_PROVIDER_IDS
 )
 
-export const VALID_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>(PROVIDER_IDS)
+export const VALID_PROVIDERS: ReadonlySet<KnownProviderId> = new Set<KnownProviderId>(PROVIDER_IDS)
 
 export function isLocalProviderId(value: unknown): value is LocalProviderId {
   return typeof value === 'string' && VALID_LOCAL_PROVIDERS.has(value as LocalProviderId)
 }
 
-export function isProviderId(value: unknown): value is ProviderId {
-  return typeof value === 'string' && VALID_PROVIDERS.has(value as ProviderId)
+export function isProviderId(value: unknown): value is KnownProviderId {
+  return typeof value === 'string' && VALID_PROVIDERS.has(value as KnownProviderId)
 }
 
-export const PROVIDER_LABELS: Record<ProviderId, string> = {
+export function isValidRemoteProviderId(value: unknown): value is ProviderId {
+  if (typeof value !== 'string') return false
+  if (VALID_PROVIDERS.has(value as KnownProviderId)) return true
+  if (!SAFE_REMOTE_PROVIDER_RE.test(value)) return false
+  return !FORBIDDEN_PROVIDER_KEYS.has(value)
+}
+
+export const PROVIDER_LABELS: Record<KnownProviderId, string> = {
   antigravity: LOCAL_PROVIDER_SPECS.antigravity.label,
   codex: LOCAL_PROVIDER_SPECS.codex.label,
   kimi: LOCAL_PROVIDER_SPECS.kimi.label,
@@ -173,6 +191,19 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
   kilocode: LOCAL_PROVIDER_SPECS.kilocode.label,
   pi: LOCAL_PROVIDER_SPECS.pi.label,
   orca: 'Orca Session Fallback'
+}
+
+export function formatProviderLabel(provider: string): string {
+  if (Object.hasOwn(PROVIDER_LABELS, provider)) {
+    return PROVIDER_LABELS[provider as KnownProviderId]
+  }
+  const cleaned = String(provider || '').trim()
+  if (!cleaned) return 'Unknown Provider'
+  return cleaned
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
 }
 
 function buildAgentToLocalProvider(): Readonly<Record<string, LocalProviderId>> {

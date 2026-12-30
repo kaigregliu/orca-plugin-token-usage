@@ -8,8 +8,10 @@ export interface ProtoField {
 export interface DecodedAntigravityUsage {
   modelEnum?: number
   modelName: string
+  hasExplicitModelName: boolean
   requestId?: string
   usageFingerprint: string
+  canonicalUsageKey: string
   inputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
@@ -23,6 +25,7 @@ export interface DecodedAntigravityStepInfo {
   timestampMs: number | null
   requestId?: string
   usageFingerprint?: string
+  usageBytes?: Uint8Array
   hasUsageField: boolean
 }
 
@@ -167,6 +170,7 @@ export function decodeAntigravityStepInfo(bytes: Uint8Array): DecodedAntigravity
       timestampMs,
       requestId: extractUsageRequestId(f9.bytes),
       usageFingerprint: toBase64(f9.bytes),
+      usageBytes: f9.bytes,
       hasUsageField: true
     }
   }
@@ -174,41 +178,35 @@ export function decodeAntigravityStepInfo(bytes: Uint8Array): DecodedAntigravity
   return { timestampMs, hasUsageField: false }
 }
 
-export function decodeAntigravityGenMetadata(
-  raw: Uint8Array
+export function buildCanonicalAntigravityUsageKey(usage: {
+  modelEnum?: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  totalOutputReported?: number
+}): string {
+  return [
+    usage.modelEnum ?? '',
+    usage.inputTokens,
+    usage.cacheReadTokens,
+    usage.cacheWriteTokens,
+    usage.outputTokens,
+    usage.reasoningTokens,
+    usage.totalOutputReported ?? ''
+  ].join('|')
+}
+
+export function decodeAntigravityUsageBytes(
+  usageBytes: Uint8Array,
+  options: {
+    explicitModelName?: string
+    fallbackModelNameByEnum?: ReadonlyMap<number, string>
+    initialWarnings?: string[]
+  } = {}
 ): DecodedAntigravityUsage | null {
-  const warnings: string[] = []
-  const top = decodeProtobufFields(raw)
-  if (top.truncated) {
-    warnings.push('Antigravity gen_metadata protobuf top-level message was truncated')
-  }
-
-  const f1 = top.fields.find((f) => f.fieldNumber === 1 && f.wireType === 2 && f.bytes)
-  if (!f1?.bytes) {
-    return null
-  }
-
-  const inner = decodeProtobufFields(f1.bytes)
-  if (inner.truncated) {
-    warnings.push('Antigravity gen_metadata field 1 message was truncated')
-  }
-
-  let modelName = ''
-  let usageBytes: Uint8Array | undefined
-
-  for (const field of inner.fields) {
-    if (field.fieldNumber === 19 && field.wireType === 2 && field.bytes) {
-      const candidate = decodeUtf8(field.bytes).trim()
-      if (candidate) modelName = candidate
-    } else if (field.fieldNumber === 4 && field.wireType === 2 && field.bytes) {
-      usageBytes = field.bytes
-    }
-  }
-
-  if (!usageBytes) {
-    return null
-  }
-
+  const warnings = options.initialWarnings ? [...options.initialWarnings] : []
   const usage = decodeProtobufFields(usageBytes)
   if (usage.truncated) {
     warnings.push('Antigravity usage protobuf message (field 1.4) was truncated')
@@ -306,8 +304,13 @@ export function decodeAntigravityGenMetadata(
     return null
   }
 
+  const explicitModelName = options.explicitModelName?.trim() || ''
+  const hasExplicitModelName = explicitModelName.length > 0
+  let modelName = explicitModelName
   if (!modelName) {
-    if (modelEnum !== undefined && KNOWN_MODEL_ENUMS[modelEnum]) {
+    if (modelEnum !== undefined && options.fallbackModelNameByEnum?.has(modelEnum)) {
+      modelName = options.fallbackModelNameByEnum.get(modelEnum)!
+    } else if (modelEnum !== undefined && KNOWN_MODEL_ENUMS[modelEnum]) {
       modelName = KNOWN_MODEL_ENUMS[modelEnum]!
     } else if (modelEnum !== undefined) {
       modelName = `antigravity-model-${modelEnum}`
@@ -319,8 +322,18 @@ export function decodeAntigravityGenMetadata(
   return {
     modelEnum,
     modelName,
+    hasExplicitModelName,
     requestId,
     usageFingerprint: toBase64(usageBytes),
+    canonicalUsageKey: buildCanonicalAntigravityUsageKey({
+      modelEnum,
+      inputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      outputTokens,
+      reasoningTokens,
+      totalOutputReported: totalOutput
+    }),
     inputTokens,
     cacheReadTokens,
     cacheWriteTokens,
@@ -329,6 +342,49 @@ export function decodeAntigravityGenMetadata(
     totalOutputReported: totalOutput,
     warnings
   }
+}
+
+export function decodeAntigravityGenMetadata(
+  raw: Uint8Array,
+  options: { fallbackModelNameByEnum?: ReadonlyMap<number, string> } = {}
+): DecodedAntigravityUsage | null {
+  const warnings: string[] = []
+  const top = decodeProtobufFields(raw)
+  if (top.truncated) {
+    warnings.push('Antigravity gen_metadata protobuf top-level message was truncated')
+  }
+
+  const f1 = top.fields.find((f) => f.fieldNumber === 1 && f.wireType === 2 && f.bytes)
+  if (!f1?.bytes) {
+    return null
+  }
+
+  const inner = decodeProtobufFields(f1.bytes)
+  if (inner.truncated) {
+    warnings.push('Antigravity gen_metadata field 1 message was truncated')
+  }
+
+  let modelName = ''
+  let usageBytes: Uint8Array | undefined
+
+  for (const field of inner.fields) {
+    if (field.fieldNumber === 19 && field.wireType === 2 && field.bytes) {
+      const candidate = decodeUtf8(field.bytes).trim()
+      if (candidate) modelName = candidate
+    } else if (field.fieldNumber === 4 && field.wireType === 2 && field.bytes) {
+      usageBytes = field.bytes
+    }
+  }
+
+  if (!usageBytes) {
+    return null
+  }
+
+  return decodeAntigravityUsageBytes(usageBytes, {
+    explicitModelName: modelName,
+    fallbackModelNameByEnum: options.fallbackModelNameByEnum,
+    initialWarnings: warnings
+  })
 }
 
 export function encodeVarint(value: number | bigint): Uint8Array {

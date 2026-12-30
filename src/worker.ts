@@ -4,6 +4,8 @@ import os from 'node:os'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { FileScanCache } from './adapters/index.ts'
 import {
+  type EphemeralSessionArchive,
+  MAX_EPHEMERAL_ARCHIVE_ENTRIES,
   type MachineBucketsInput,
   PLUGIN_VERSION,
   buildDashboardSnapshot,
@@ -12,7 +14,9 @@ import {
   formatCostUsd,
   formatSummaryText,
   formatTokensCompact,
-  runLocalScan
+  isEphemeralAntigravityCacheKey,
+  runLocalScan,
+  sanitizeEphemeralArchive
 } from './aggregator.ts'
 import { toStrictJson } from './json.ts'
 import {
@@ -26,7 +30,8 @@ import {
   isValidHttpBaseUrl,
   normalizePeerBaseUrl,
   pullRemotePeers,
-  testPeerConnection
+  testPeerConnection,
+  validateRemoteBucketWithReason
 } from './peer-client.ts'
 import { PeerHttpServer } from './peer-server.ts'
 import { cloneDefaultPricing, sanitizePricingTable } from './pricing.ts'
@@ -51,6 +56,8 @@ const STORAGE_KEYS = {
   machineId: 'machineId',
   fileCacheMeta: 'fileScanCacheMeta:v2',
   fileCacheChunkPrefix: 'fileScanCacheChunk:v2:',
+  ephemeralArchiveMeta: 'ephemeralArchiveMeta:v1',
+  ephemeralArchiveChunkPrefix: 'ephemeralArchiveChunk:v1:',
   pricing: 'pricingTable:v1',
   peerCacheMetaPrefix: 'peerCacheMeta:v2:',
   peerCacheChunkPrefix: 'peerCacheChunk:v2:'
@@ -78,6 +85,8 @@ interface WorkerRuntime {
   settings: PluginSettingsState
   pricing: PricingTable
   localBuckets: AggregatedBucket[]
+  lastKnownFileCache: FileScanCache
+  lastKnownEphemeralArchive: EphemeralSessionArchive
   sources: SourceStatus[]
   peerStatuses: PeerStatus[]
   peerSnapshots: CachedPeerSnapshot[]
@@ -241,20 +250,76 @@ function parseChunkMeta(raw: unknown): ChunkMeta | null {
   return { gen: o.gen, chunks: o.chunks }
 }
 
+type ChunkedLoadResult =
+  | { status: 'missing' }
+  | { status: 'ok'; meta: Record<string, unknown>; chunks: JsonValue[] }
+  | {
+      status: 'incomplete'
+      meta: Record<string, unknown>
+      chunks: (JsonValue | null)[]
+      failedIndices: number[]
+      error: string
+    }
+
 async function loadChunkedStorage(
   storage: Pick<OrcaWorkerApi['storage'], 'get'>,
   metaKey: string,
   chunkKeyPrefix: string
-): Promise<{ meta: Record<string, unknown>; chunks: (JsonValue | null)[] } | null> {
+): Promise<ChunkedLoadResult> {
   const metaRaw = await storage.get(metaKey)
+  if (metaRaw === null || metaRaw === undefined) {
+    return { status: 'missing' }
+  }
   const meta = parseChunkMeta(metaRaw)
-  if (!meta) return null
-  const chunks = await Promise.all(
+  if (!meta) {
+    return {
+      status: 'incomplete',
+      meta: {},
+      chunks: [],
+      failedIndices: [],
+      error: `Invalid chunk metadata for ${metaKey}`
+    }
+  }
+  const settled = await Promise.allSettled(
     Array.from({ length: meta.chunks }, (_, i) =>
-      storage.get(`${chunkKeyPrefix}${meta.gen}:${i}`).catch(() => null)
+      storage.get(`${chunkKeyPrefix}${meta.gen}:${i}`)
     )
   )
-  return { meta: metaRaw as Record<string, unknown>, chunks }
+  const chunks: (JsonValue | null)[] = []
+  const failedIndices: number[] = []
+  let firstError = ''
+  for (let i = 0; i < settled.length; i++) {
+    const item = settled[i]!
+    if (item.status === 'rejected') {
+      chunks.push(null)
+      failedIndices.push(i)
+      if (!firstError) {
+        firstError = `chunk ${i} read failed: ${item.reason instanceof Error ? item.reason.message : String(item.reason)}`
+      }
+    } else if (item.value === null || item.value === undefined) {
+      chunks.push(null)
+      failedIndices.push(i)
+      if (!firstError) {
+        firstError = `chunk ${i} is missing`
+      }
+    } else {
+      chunks.push(item.value)
+    }
+  }
+  if (failedIndices.length > 0) {
+    return {
+      status: 'incomplete',
+      meta: metaRaw as Record<string, unknown>,
+      chunks,
+      failedIndices,
+      error: firstError
+    }
+  }
+  return {
+    status: 'ok',
+    meta: metaRaw as Record<string, unknown>,
+    chunks: chunks as JsonValue[]
+  }
 }
 
 const chunkStorageWriteChains = new Map<string, Promise<void>>()
@@ -270,24 +335,46 @@ async function saveChunkedStorage(
   const run = prev
     .catch(() => {})
     .then(async () => {
-      const prevMeta = parseChunkMeta(await storage.get(metaKey).catch(() => null))
+      const prevMetaRaw = await storage.get(metaKey)
+      let prevMeta: ChunkMeta | null = null
+      if (prevMetaRaw !== null && prevMetaRaw !== undefined) {
+        prevMeta = parseChunkMeta(prevMetaRaw)
+        if (!prevMeta) {
+          throw new Error(`Corrupt chunk metadata for ${metaKey}; refusing unsafe overwrite`)
+        }
+      }
       const nextGen = (prevMeta?.gen ?? 0) + 1
+      const nextChunkKeys = chunks.map((_, i) => `${chunkKeyPrefix}${nextGen}:${i}`)
 
-      // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer, then delete old chunks
-      await Promise.all(
-        chunks.map((chunk, i) => storage.set(`${chunkKeyPrefix}${nextGen}:${i}`, toStrictJson(chunk)))
-      )
-      await storage.set(
-        metaKey,
-        toStrictJson({
-          ...extraMeta,
-          gen: nextGen,
-          chunks: chunks.length
-        })
-      )
+      // Atomic generation swap: write all new-generation chunks first, then swap metadata pointer,
+      // cleaning up any partial nextGen chunks on failure so the previous generation stays intact.
+      try {
+        const writeResults = await Promise.allSettled(
+          chunks.map((chunk, i) => storage.set(nextChunkKeys[i]!, toStrictJson(chunk)))
+        )
+        const firstFailed = writeResults.find(
+          (r): r is PromiseRejectedResult => r.status === 'rejected'
+        )
+        if (firstFailed) {
+          throw firstFailed.reason
+        }
+        await storage.set(
+          metaKey,
+          toStrictJson({
+            ...extraMeta,
+            gen: nextGen,
+            chunks: chunks.length
+          })
+        )
+      } catch (err) {
+        await Promise.allSettled(
+          nextChunkKeys.map((key) => storage.delete(key).catch(() => {}))
+        )
+        throw err
+      }
 
       if (prevMeta) {
-        await Promise.all(
+        await Promise.allSettled(
           Array.from({ length: prevMeta.chunks }, (_, i) =>
             storage.delete(`${chunkKeyPrefix}${prevMeta.gen}:${i}`).catch(() => {})
           )
@@ -308,51 +395,397 @@ async function saveChunkedStorage(
   }
 }
 
-async function loadFileCache(orca: OrcaWorkerApi): Promise<FileScanCache> {
-  const merged: FileScanCache = {}
-  try {
-    const loaded = await loadChunkedStorage(
-      orca.storage,
-      STORAGE_KEYS.fileCacheMeta,
-      STORAGE_KEYS.fileCacheChunkPrefix
-    )
-    if (!loaded) return merged
-    for (const chunk of loaded.chunks) {
-      if (chunk && typeof chunk === 'object' && !Array.isArray(chunk)) {
-        Object.assign(merged, chunk as unknown as FileScanCache)
+const SPLIT_ENTRY_VERSION = 2
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+type SplitEntryChunk = {
+  __orcaSplitEntry: 2
+  key: string
+  part: number
+  totalParts: number
+  checksum: string
+  data: string
+}
+
+function computeSplitEntryChecksum(key: string, serializedEntryJson: string): string {
+  return crypto
+    .createHash('sha256')
+    .update('orca-token-usage:split-entry:v2\0')
+    .update(String(Buffer.byteLength(key, 'utf8')))
+    .update(':')
+    .update(key)
+    .update('\0')
+    .update(serializedEntryJson)
+    .digest('hex')
+}
+
+function parseSplitEntryChunk(chunk: Record<string, unknown>): SplitEntryChunk | null {
+  if (
+    chunk.__orcaSplitEntry !== SPLIT_ENTRY_VERSION ||
+    typeof chunk.key !== 'string' ||
+    chunk.key.length === 0 ||
+    typeof chunk.part !== 'number' ||
+    !Number.isInteger(chunk.part) ||
+    typeof chunk.totalParts !== 'number' ||
+    !Number.isInteger(chunk.totalParts) ||
+    chunk.totalParts <= 0 ||
+    chunk.part < 0 ||
+    chunk.part >= chunk.totalParts ||
+    typeof chunk.checksum !== 'string' ||
+    !SHA256_HEX_RE.test(chunk.checksum) ||
+    typeof chunk.data !== 'string' ||
+    Object.keys(chunk).length !== 6
+  ) {
+    return null
+  }
+  return chunk as SplitEntryChunk
+}
+
+function sliceStringByJsonBudget(str: string, maxJsonBytes: number): string[] {
+  if (maxJsonBytes < 64) {
+    throw new Error(`Chunk JSON byte budget too small (${maxJsonBytes})`)
+  }
+  const slices: string[] = []
+  let offset = 0
+  const totalLen = str.length
+
+  while (offset < totalLen) {
+    const maxChars = Math.min(totalLen - offset, maxJsonBytes)
+    let end = Math.min(totalLen, offset + maxChars)
+    if (
+      end < totalLen &&
+      end > offset + 1 &&
+      str.charCodeAt(end - 1) >= 0xd800 &&
+      str.charCodeAt(end - 1) <= 0xdbff
+    ) {
+      end--
+    }
+
+    if (Buffer.byteLength(JSON.stringify(str.slice(offset, end)), 'utf8') > maxJsonBytes) {
+      let lo = 1
+      let hi = end - offset
+      while (lo < hi) {
+        const mid = lo + ((hi - lo + 1) >> 1)
+        const bytes = Buffer.byteLength(JSON.stringify(str.slice(offset, offset + mid)), 'utf8')
+        if (bytes <= maxJsonBytes) {
+          lo = mid
+        } else {
+          hi = mid - 1
+        }
+      }
+      end = offset + lo
+      if (
+        end < totalLen &&
+        end > offset + 1 &&
+        str.charCodeAt(end - 1) >= 0xd800 &&
+        str.charCodeAt(end - 1) <= 0xdbff
+      ) {
+        end--
       }
     }
-  } catch {
-    // Corrupted or empty cache
+
+    const piece = str.slice(offset, end)
+    if (piece.length === 0 || Buffer.byteLength(JSON.stringify(piece), 'utf8') > maxJsonBytes) {
+      throw new Error('Failed to slice oversized storage entry within chunk byte budget')
+    }
+    slices.push(piece)
+    offset = end
+  }
+
+  return slices.length > 0 ? slices : ['']
+}
+
+function packRecordChunks(record: Record<string, unknown>): JsonValue[] {
+  const chunks: JsonValue[] = []
+  let current: Record<string, JsonValue> = {}
+  let currentBytes = 2 // "{}"
+
+  for (const [k, v] of Object.entries(record)) {
+    if (FORBIDDEN_RECORD_KEYS.has(k)) continue
+    const strictEntry = toStrictJson(v)
+    const pairJson = `${JSON.stringify(k)}:${JSON.stringify(strictEntry)}`
+    const pairBytes = Buffer.byteLength(pairJson, 'utf8')
+
+    if (2 + pairBytes > MAX_CACHE_CHUNK_BYTES) {
+      // Persist oversized single entry across multiple strict-JSON split chunks with sha256 integrity
+      const serialized = JSON.stringify(strictEntry)
+      const checksum = computeSplitEntryChecksum(k, serialized)
+      const overhead = Buffer.byteLength(
+        JSON.stringify({
+          __orcaSplitEntry: SPLIT_ENTRY_VERSION,
+          key: k,
+          part: 999_999,
+          totalParts: 999_999,
+          checksum,
+          data: ''
+        }),
+        'utf8'
+      )
+      const dataBudget = MAX_CACHE_CHUNK_BYTES - overhead
+      if (dataBudget < 1024) {
+        throw new Error(`Storage entry key exceeds chunk byte budget: ${k.slice(0, 64)}`)
+      }
+      const slices = sliceStringByJsonBudget(serialized, dataBudget)
+      for (let p = 0; p < slices.length; p++) {
+        const splitChunk: SplitEntryChunk = {
+          __orcaSplitEntry: SPLIT_ENTRY_VERSION,
+          key: k,
+          part: p,
+          totalParts: slices.length,
+          checksum,
+          data: slices[p]!
+        }
+        if (Buffer.byteLength(JSON.stringify(splitChunk), 'utf8') > MAX_CACHE_CHUNK_BYTES) {
+          throw new Error(`Split chunk ${p}/${slices.length} exceeded byte budget for key ${k.slice(0, 64)}`)
+        }
+        chunks.push(splitChunk as unknown as JsonValue)
+      }
+      continue
+    }
+
+    const extraBytes = Object.keys(current).length > 0 ? pairBytes + 1 : pairBytes
+    if (currentBytes + extraBytes > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
+      chunks.push(current)
+      current = {}
+      currentBytes = 2
+    }
+    current[k] = strictEntry
+    currentBytes += Object.keys(current).length > 1 ? pairBytes + 1 : pairBytes
+  }
+
+  if (Object.keys(current).length > 0) {
+    chunks.push(current)
+  }
+
+  return chunks
+}
+
+function unpackRecordChunks(
+  chunks: readonly JsonValue[],
+  label: string
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = Object.create(null)
+  const splitGroups = new Map<
+    string,
+    { totalParts: number; checksum: string; parts: Map<number, string> }
+  >()
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]
+    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
+      throw new Error(`${label} load incomplete: chunk ${i} is malformed`)
+    }
+    const rec = chunk as Record<string, unknown>
+    if (Object.hasOwn(rec, '__orcaSplitEntry')) {
+      const split = parseSplitEntryChunk(rec)
+      if (!split) {
+        throw new Error(`${label} load incomplete: chunk ${i} has invalid split metadata`)
+      }
+      if (FORBIDDEN_RECORD_KEYS.has(split.key)) {
+        throw new Error(`${label} load incomplete: chunk ${i} has forbidden split key`)
+      }
+      let group = splitGroups.get(split.key)
+      if (!group) {
+        group = {
+          totalParts: split.totalParts,
+          checksum: split.checksum,
+          parts: new Map()
+        }
+        splitGroups.set(split.key, group)
+      } else {
+        if (group.totalParts !== split.totalParts) {
+          throw new Error(
+            `${label} load incomplete: inconsistent split totalParts for ${split.key}`
+          )
+        }
+        if (group.checksum !== split.checksum) {
+          throw new Error(
+            `${label} load incomplete: inconsistent split checksum for ${split.key}`
+          )
+        }
+      }
+      if (group.parts.has(split.part)) {
+        throw new Error(
+          `${label} load incomplete: duplicate split part ${split.part} for ${split.key}`
+        )
+      }
+      group.parts.set(split.part, split.data)
+      continue
+    }
+
+    for (const [k, v] of Object.entries(rec)) {
+      if (FORBIDDEN_RECORD_KEYS.has(k)) continue
+      if (Object.hasOwn(merged, k)) {
+        throw new Error(`${label} load incomplete: duplicate key ${k}`)
+      }
+      merged[k] = v
+    }
+  }
+
+  for (const [key, group] of splitGroups.entries()) {
+    if (Object.hasOwn(merged, key)) {
+      throw new Error(`${label} load incomplete: duplicate split/normal key ${key}`)
+    }
+    if (group.parts.size !== group.totalParts) {
+      throw new Error(
+        `${label} load incomplete: split entry ${key} missing parts (${group.parts.size}/${group.totalParts})`
+      )
+    }
+    const ordered: string[] = new Array(group.totalParts)
+    for (let p = 0; p < group.totalParts; p++) {
+      const partData = group.parts.get(p)
+      if (partData === undefined) {
+        throw new Error(`${label} load incomplete: split entry ${key} missing part ${p}`)
+      }
+      ordered[p] = partData
+    }
+    const reconstructed = ordered.join('')
+    const actualChecksum = computeSplitEntryChecksum(key, reconstructed)
+    if (actualChecksum !== group.checksum) {
+      throw new Error(`${label} load incomplete: split entry ${key} checksum mismatch`)
+    }
+    try {
+      merged[key] = JSON.parse(reconstructed) as unknown
+    } catch (err) {
+      throw new Error(
+        `${label} load incomplete: split entry ${key} JSON parse failed: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+  }
+
+  return merged
+}
+
+function validatePersistedFileCacheEntry(
+  key: string,
+  raw: unknown
+): FileScanCache[string] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`File scan cache load incomplete: entry ${key} is malformed`)
+  }
+  const o = raw as Record<string, unknown>
+  if (typeof o.mtimeMs !== 'number' || !Number.isFinite(o.mtimeMs) || o.mtimeMs < 0) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid mtimeMs`)
+  }
+  if (typeof o.size !== 'number' || !Number.isFinite(o.size) || o.size < 0) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid size`)
+  }
+  if (
+    o.walMtimeMs !== undefined &&
+    (typeof o.walMtimeMs !== 'number' || !Number.isFinite(o.walMtimeMs) || o.walMtimeMs < 0)
+  ) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid walMtimeMs`)
+  }
+  if (
+    o.walSize !== undefined &&
+    (typeof o.walSize !== 'number' || !Number.isFinite(o.walSize) || o.walSize < 0)
+  ) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid walSize`)
+  }
+  if (o.auxFingerprint !== undefined && typeof o.auxFingerprint !== 'string') {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid auxFingerprint`)
+  }
+  if (
+    typeof o.sessionCount !== 'number' ||
+    !Number.isInteger(o.sessionCount) ||
+    o.sessionCount < 0
+  ) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid sessionCount`)
+  }
+  if (!Array.isArray(o.buckets)) {
+    throw new Error(`File scan cache load incomplete: entry ${key} missing buckets array`)
+  }
+  if (!Array.isArray(o.warnings) || !o.warnings.every((w) => typeof w === 'string')) {
+    throw new Error(`File scan cache load incomplete: entry ${key} has invalid warnings array`)
+  }
+
+  for (let i = 0; i < o.buckets.length; i++) {
+    const rawBucket = o.buckets[i]
+    const check = validateRemoteBucketWithReason(rawBucket)
+    if (!check.ok) {
+      const detail = check.field ? `${check.field} ${check.error}` : check.error
+      throw new Error(
+        `File scan cache load incomplete: entry ${key} bucket[${i}] is invalid (${detail})`
+      )
+    }
+    const ws = (rawBucket as Record<string, unknown>).workspacePath
+    if (ws !== undefined && typeof ws !== 'string') {
+      throw new Error(
+        `File scan cache load incomplete: entry ${key} bucket[${i}] has invalid workspacePath`
+      )
+    }
+  }
+
+  return raw as FileScanCache[string]
+}
+
+function validatePersistedArchiveEntry(sessionId: string, raw: unknown): void {
+  if (!sessionId || !sessionId.trim() || FORBIDDEN_RECORD_KEYS.has(sessionId)) {
+    throw new Error(`Ephemeral archive load incomplete: invalid session key ${String(sessionId)}`)
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Ephemeral archive load incomplete: entry ${sessionId} is malformed`)
+  }
+  const o = raw as Record<string, unknown>
+  if (typeof o.archivedAt !== 'number' || !Number.isFinite(o.archivedAt) || o.archivedAt <= 0) {
+    throw new Error(`Ephemeral archive load incomplete: entry ${sessionId} has invalid archivedAt`)
+  }
+  if (!Array.isArray(o.buckets) || o.buckets.length === 0) {
+    throw new Error(
+      `Ephemeral archive load incomplete: entry ${sessionId} missing or empty buckets array`
+    )
+  }
+  for (let i = 0; i < o.buckets.length; i++) {
+    const rawBucket = o.buckets[i]
+    const check = validateRemoteBucketWithReason(rawBucket)
+    if (!check.ok) {
+      const detail = check.field ? `${check.field} ${check.error}` : check.error
+      throw new Error(
+        `Ephemeral archive load incomplete: entry ${sessionId} bucket[${i}] is invalid (${detail})`
+      )
+    }
+    if (check.bucket.provider !== 'antigravity' || check.bucket.sessionIds.length === 0) {
+      throw new Error(
+        `Ephemeral archive load incomplete: entry ${sessionId} bucket[${i}] is not a valid antigravity session bucket`
+      )
+    }
+    const ws = (rawBucket as Record<string, unknown>).workspacePath
+    if (ws !== undefined && typeof ws !== 'string') {
+      throw new Error(
+        `Ephemeral archive load incomplete: entry ${sessionId} bucket[${i}] has invalid workspacePath`
+      )
+    }
+  }
+}
+
+export async function loadFileCache(
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get'> }
+): Promise<FileScanCache> {
+  const loaded = await loadChunkedStorage(
+    orca.storage,
+    STORAGE_KEYS.fileCacheMeta,
+    STORAGE_KEYS.fileCacheChunkPrefix
+  )
+  if (loaded.status === 'missing') return {}
+  if (loaded.status === 'incomplete') {
+    throw new Error(`File scan cache load incomplete: ${loaded.error}`)
+  }
+
+  const rawMerged = unpackRecordChunks(loaded.chunks, 'File scan cache')
+  const merged: FileScanCache = {}
+  for (const [k, v] of Object.entries(rawMerged)) {
+    merged[k] = validatePersistedFileCacheEntry(k, v)
   }
   return merged
 }
 
-async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise<void> {
+export async function saveFileCache(
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>; log: OrcaWorkerApi['log'] },
+  cache: FileScanCache
+): Promise<void> {
   try {
-    const chunks: JsonValue[] = []
-    let current: FileScanCache = {}
-    let currentBytes = 2
-
-    for (const [k, v] of Object.entries(cache)) {
-      const strictEntry = toStrictJson(v)
-      const entrySize = Buffer.byteLength(JSON.stringify({ [k]: strictEntry }), 'utf8')
-      if (entrySize > MAX_CACHE_CHUNK_BYTES) {
-        // Skip single oversized file entry so it does not abort persistence for all other files
-        continue
-      }
-      if (currentBytes + entrySize > MAX_CACHE_CHUNK_BYTES && Object.keys(current).length > 0) {
-        chunks.push(current as unknown as JsonValue)
-        current = {}
-        currentBytes = 2
-      }
-      current[k] = strictEntry as unknown as FileScanCache[string]
-      currentBytes += entrySize
-    }
-    if (Object.keys(current).length > 0) {
-      chunks.push(current as unknown as JsonValue)
-    }
-
+    const chunks = packRecordChunks(cache as Record<string, unknown>)
     await saveChunkedStorage(
       orca.storage,
       STORAGE_KEYS.fileCacheMeta,
@@ -361,9 +794,56 @@ async function saveFileCache(orca: OrcaWorkerApi, cache: FileScanCache): Promise
     )
   } catch (err) {
     safeLog(
-      orca,
+      orca as OrcaWorkerApi,
       `[storage] Failed to persist file cache: ${err instanceof Error ? err.message : String(err)}`
     )
+    throw err
+  }
+}
+
+export async function loadEphemeralArchive(
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get'> }
+): Promise<EphemeralSessionArchive> {
+  const loaded = await loadChunkedStorage(
+    orca.storage,
+    STORAGE_KEYS.ephemeralArchiveMeta,
+    STORAGE_KEYS.ephemeralArchiveChunkPrefix
+  )
+  if (loaded.status === 'missing') return {}
+  if (loaded.status === 'incomplete') {
+    throw new Error(`Ephemeral archive load incomplete: ${loaded.error}`)
+  }
+
+  const merged = unpackRecordChunks(loaded.chunks, 'Ephemeral archive')
+  for (const [sessionId, entry] of Object.entries(merged)) {
+    validatePersistedArchiveEntry(sessionId, entry)
+  }
+  // Preserve all persisted entries from staged Phase-1 generations without premature cap eviction on load
+  return sanitizeEphemeralArchive(merged, Infinity)
+}
+
+export async function saveEphemeralArchive(
+  orca: { storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set' | 'delete'>; log: OrcaWorkerApi['log'] },
+  archive: EphemeralSessionArchive,
+  options: { maxEntries?: number } = {}
+): Promise<void> {
+  try {
+    // Do NOT apply MAX_EPHEMERAL_ARCHIVE_ENTRIES cap unless explicitly requested (Phase 3);
+    // Phase 1 staged archives may temporarily hold >2000 entries until fileScanCache commits.
+    const clean = sanitizeEphemeralArchive(archive, options.maxEntries ?? Infinity)
+    const chunks = packRecordChunks(clean as Record<string, unknown>)
+    await saveChunkedStorage(
+      orca.storage,
+      STORAGE_KEYS.ephemeralArchiveMeta,
+      STORAGE_KEYS.ephemeralArchiveChunkPrefix,
+      chunks
+    )
+  } catch (err) {
+    safeLog(
+      orca as OrcaWorkerApi,
+      `[storage] Failed to persist ephemeral archive: ${err instanceof Error ? err.message : String(err)}`
+    )
+    throw err
   }
 }
 
@@ -378,7 +858,7 @@ export function createPeerStorageAdapter(
           `${STORAGE_KEYS.peerCacheMetaPrefix}${peerId}`,
           `${STORAGE_KEYS.peerCacheChunkPrefix}${peerId}:`
         )
-        if (!loaded) return null
+        if (loaded.status !== 'ok') return null
         const m = loaded.meta
         if (
           typeof m.machineId !== 'string' ||
@@ -823,22 +1303,134 @@ async function executeSingleRefresh(rt: WorkerRuntime, forceFull: boolean): Prom
   const settingsSnapshot = rt.settings
 
   try {
-    const cache = forceFull ? {} : await loadFileCache(rt.orca)
+    const storageWarnings: string[] = []
+    let fileCacheLoadOk = true
+    let existingCache: FileScanCache = {}
+    try {
+      existingCache = await loadFileCache(rt.orca)
+      rt.lastKnownFileCache = existingCache
+    } catch (err) {
+      fileCacheLoadOk = false
+      existingCache = rt.lastKnownFileCache
+      const msg = `File scan cache load incomplete (refusing destructive overwrite): ${err instanceof Error ? err.message : String(err)}`
+      storageWarnings.push(msg)
+      safeLog(rt.orca, `[storage] ${msg}`)
+    }
+
+    let archiveLoadOk = true
+    let existingArchive: EphemeralSessionArchive = {}
+    try {
+      existingArchive = await loadEphemeralArchive(rt.orca)
+      rt.lastKnownEphemeralArchive = existingArchive
+    } catch (err) {
+      archiveLoadOk = false
+      existingArchive = rt.lastKnownEphemeralArchive
+      const msg = `Ephemeral archive load incomplete (refusing destructive overwrite): ${err instanceof Error ? err.message : String(err)}`
+      storageWarnings.push(msg)
+      safeLog(rt.orca, `[storage] ${msg}`)
+    }
+
     const localRes = await runLocalScan({
       machineId: rt.machineId,
       platform: process.platform,
       settings: settingsSnapshot,
-      cache,
+      cache: forceFull ? {} : existingCache,
+      previousCacheForArchive: forceFull ? existingCache : undefined,
+      ephemeralArchive: existingArchive,
       orca: rt.orca
     })
     if (rt.disposed || runGeneration !== rt.scanGeneration) {
       return
     }
 
+    // Crash-consistent 3-phase commit ordering:
+    // Phase 1: Durably commit archive ADDITIONS/PROMOTIONS FIRST (retaining any superseded entries).
+    let additionsCommitted = archiveLoadOk
+    if (localRes.ephemeralArchiveAdditionsChanged) {
+      if (!archiveLoadOk) {
+        additionsCommitted = false
+        safeLog(
+          rt.orca,
+          '[storage] Skipped ephemeral archive save after incomplete load; preserving vanished session cache entries.'
+        )
+      } else {
+        try {
+          await saveEphemeralArchive(rt.orca, localRes.preDeleteEphemeralArchive, {
+            maxEntries: Infinity
+          })
+          rt.lastKnownEphemeralArchive = localRes.preDeleteEphemeralArchive
+        } catch (err) {
+          additionsCommitted = false
+          const msg = `Ephemeral archive write failed (preserving vanished session cache entries): ${err instanceof Error ? err.message : String(err)}`
+          storageWarnings.push(msg)
+          safeLog(rt.orca, `[storage] ${msg}`)
+        }
+      }
+    }
+
+    // Phase 2: Commit fileScanCache (ONLY if initial cache load was complete) and propagate write errors.
+    let fileCacheCommitted = false
+    if (!fileCacheLoadOk) {
+      safeLog(
+        rt.orca,
+        '[storage] Skipped file scan cache save after incomplete load to prevent destructive truncation.'
+      )
+    } else {
+      let cacheToSave = localRes.updatedCache
+      if (!additionsCommitted) {
+        cacheToSave = { ...localRes.updatedCache }
+        for (const [key, entry] of Object.entries(existingCache)) {
+          if (isEphemeralAntigravityCacheKey(key) && !(key in cacheToSave)) {
+            cacheToSave[key] = entry
+          }
+        }
+      }
+      try {
+        await saveFileCache(rt.orca, cacheToSave)
+        rt.lastKnownFileCache = cacheToSave
+        fileCacheCommitted = true
+      } catch (err) {
+        fileCacheCommitted = false
+        const msg = `File scan cache write failed (preserving archived sessions): ${err instanceof Error ? err.message : String(err)}`
+        storageWarnings.push(msg)
+        safeLog(rt.orca, `[storage] ${msg}`)
+      }
+    }
+
+    // Phase 3: ONLY after fileScanCache succeeds (and archive load/additions succeeded),
+    // commit archive DELETIONS/EVICTIONS for entries superseded by the persisted live scan.
+    if (
+      fileCacheCommitted &&
+      archiveLoadOk &&
+      additionsCommitted &&
+      localRes.ephemeralArchiveDeletionsPending
+    ) {
+      try {
+        await saveEphemeralArchive(rt.orca, localRes.updatedEphemeralArchive, {
+          maxEntries: MAX_EPHEMERAL_ARCHIVE_ENTRIES
+        })
+        rt.lastKnownEphemeralArchive = localRes.updatedEphemeralArchive
+      } catch (err) {
+        const msg = `Ephemeral archive cleanup failed (superseded entries remain safely deduplicated): ${err instanceof Error ? err.message : String(err)}`
+        storageWarnings.push(msg)
+        safeLog(rt.orca, `[storage] ${msg}`)
+      }
+    }
+
+    if (storageWarnings.length > 0) {
+      const agSource = localRes.sources.find((s) => s.provider === 'antigravity')
+      if (agSource) {
+        for (const w of storageWarnings) {
+          if (!agSource.warnings.includes(w)) {
+            agSource.warnings.push(w)
+          }
+        }
+      }
+    }
+
     rt.localBuckets = localRes.buckets
     rt.sources = localRes.sources
     rt.lastScanAt = localRes.lastScanAt
-    await saveFileCache(rt.orca, localRes.updatedCache)
 
     if (settingsSnapshot.remotePeers.length > 0) {
       await pullAndMergeRemotePeers(rt, settingsSnapshot.remotePeers)
@@ -1263,6 +1855,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     settings,
     pricing,
     localBuckets: [],
+    lastKnownFileCache: {},
+    lastKnownEphemeralArchive: {},
     sources: [],
     peerStatuses: [],
     peerSnapshots: [],

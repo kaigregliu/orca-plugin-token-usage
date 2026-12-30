@@ -42,6 +42,7 @@ export interface AdapterScanResult {
   cachedBuckets: AggregatedBucket[]
   updatedCacheEntries: Record<string, CachedFileEntry>
   activeFileKeys: string[]
+  failedFileKeys?: string[]
   pathHealth: SourcePathHealth[]
   fileCount: number
   sessionCount: number

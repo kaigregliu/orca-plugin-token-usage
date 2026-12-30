@@ -26,8 +26,9 @@ import {
   fetchOrcaEnrichment
 } from './adapters/orca-fallback.ts'
 import { discoverSystemLocalPathsAsync } from './paths.ts'
+import { sanitizeRemoteBucket } from './peer-client.ts'
 import { estimateCostUsd } from './pricing.ts'
-import { PROVIDER_LABELS, isLocalProviderEnabled } from './providers.ts'
+import { PROVIDER_LABELS, formatProviderLabel, isLocalProviderEnabled } from './providers.ts'
 import type {
   AggregatedBucket,
   DailyHeatmapCell,
@@ -68,6 +69,138 @@ function loadPluginVersion(): string {
 
 export const PLUGIN_VERSION = loadPluginVersion()
 export const HEATMAP_DAYS = 365
+export const EPHEMERAL_AGY_CACHE_KEY_PREFIX = 'antigravity::orca::'
+export const MAX_EPHEMERAL_ARCHIVE_ENTRIES = 2000
+
+const FORBIDDEN_ARCHIVE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export interface ArchivedEphemeralSession {
+  archivedAt: number
+  buckets: AggregatedBucket[]
+}
+
+export type EphemeralSessionArchive = Record<string, ArchivedEphemeralSession>
+
+export function isEphemeralAntigravityCacheKey(key: string): boolean {
+  return key.startsWith(EPHEMERAL_AGY_CACHE_KEY_PREFIX)
+}
+
+function archiveSessionLastActivityMs(entry: ArchivedEphemeralSession): number {
+  let maxTs = 0
+  for (const b of entry.buckets) {
+    if (b.lastTimestampMs > maxTs) maxTs = b.lastTimestampMs
+  }
+  return maxTs > 0 ? maxTs : entry.archivedAt
+}
+
+interface SessionCoverage {
+  totalTokens: number
+  turns: number
+}
+
+function computeBucketsCoverage(buckets: readonly AggregatedBucket[]): SessionCoverage {
+  let totalTokens = 0
+  let turns = 0
+  for (const b of buckets) {
+    totalTokens += bucketTotalTokens(b)
+    turns += b.turns
+  }
+  return { totalTokens, turns }
+}
+
+function liveCoversArchived(live: SessionCoverage, archived: SessionCoverage): boolean {
+  return live.totalTokens >= archived.totalTokens && live.turns >= archived.turns
+}
+
+function isRicherCoverage(a: SessionCoverage, b: SessionCoverage): boolean {
+  return a.totalTokens > b.totalTokens || (a.totalTokens === b.totalTokens && a.turns > b.turns)
+}
+
+function counterMapToRecord(map: ReadonlyMap<string, number>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [key, value] of map.entries()) {
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      })
+    } else {
+      out[key] = value
+    }
+  }
+  return out
+}
+
+function sanitizeArchivedBucket(raw: unknown): AggregatedBucket | null {
+  const clean = sanitizeRemoteBucket(raw)
+  if (!clean) return null
+  if (clean.provider !== 'antigravity' || clean.sessionIds.length === 0) return null
+  const o = raw as Record<string, unknown>
+  const workspacePath =
+    typeof o.workspacePath === 'string' && o.workspacePath.trim()
+      ? o.workspacePath.trim()
+      : undefined
+  return {
+    ...clean,
+    origin: 'orca',
+    ...(workspacePath ? { workspacePath } : {})
+  }
+}
+
+export function capEphemeralArchive(
+  archive: EphemeralSessionArchive,
+  maxEntries: number = MAX_EPHEMERAL_ARCHIVE_ENTRIES
+): { archive: EphemeralSessionArchive; evicted: boolean } {
+  const limit = Math.max(1, Math.floor(Number.isFinite(maxEntries) ? maxEntries : MAX_EPHEMERAL_ARCHIVE_ENTRIES))
+  const entries = Object.entries(archive)
+  if (entries.length <= limit) {
+    return { archive, evicted: false }
+  }
+  entries.sort(
+    ([, a], [, b]) =>
+      archiveSessionLastActivityMs(b) - archiveSessionLastActivityMs(a) ||
+      b.archivedAt - a.archivedAt
+  )
+  const trimmed: EphemeralSessionArchive = {}
+  for (const [k, v] of entries.slice(0, limit)) {
+    trimmed[k] = v
+  }
+  return { archive: trimmed, evicted: true }
+}
+
+export function sanitizeEphemeralArchive(
+  raw: unknown,
+  maxEntries: number = MAX_EPHEMERAL_ARCHIVE_ENTRIES
+): EphemeralSessionArchive {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {}
+  }
+  const out: EphemeralSessionArchive = {}
+  const now = Date.now()
+  for (const [sessionId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!sessionId || !sessionId.trim() || FORBIDDEN_ARCHIVE_KEYS.has(sessionId)) continue
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    const rec = value as Record<string, unknown>
+    if (!Array.isArray(rec.buckets)) continue
+    const buckets: AggregatedBucket[] = []
+    for (const rawBucket of rec.buckets) {
+      const clean = sanitizeArchivedBucket(rawBucket)
+      if (clean) buckets.push(clean)
+    }
+    if (buckets.length === 0) continue
+    const archivedAt =
+      typeof rec.archivedAt === 'number' && Number.isFinite(rec.archivedAt) && rec.archivedAt > 0
+        ? Math.floor(rec.archivedAt)
+        : now
+    out[sessionId] = {
+      archivedAt,
+      buckets: mergeBuckets(buckets)
+    }
+  }
+  return Number.isFinite(maxEntries) ? capEphemeralArchive(out, maxEntries).archive : out
+}
 
 export { PROVIDER_LABELS }
 
@@ -94,6 +227,13 @@ export interface LocalScanOutput {
   buckets: AggregatedBucket[]
   sources: SourceStatus[]
   updatedCache: FileScanCache
+  /** Phase-1 archive containing newly promoted/upgraded vanished sessions WITHOUT deleting superseded live entries yet. */
+  preDeleteEphemeralArchive: EphemeralSessionArchive
+  ephemeralArchiveAdditionsChanged: boolean
+  /** Final archive after both promotions and superseded-entry deletions/evictions. */
+  updatedEphemeralArchive: EphemeralSessionArchive
+  ephemeralArchiveDeletionsPending: boolean
+  ephemeralArchiveChanged: boolean
   lastScanAt: number
 }
 
@@ -102,6 +242,9 @@ export interface RunLocalScanOptions {
   platform: NodeJS.Platform
   settings: PluginSettingsState
   cache: FileScanCache
+  previousCacheForArchive?: FileScanCache
+  ephemeralArchive?: EphemeralSessionArchive
+  maxEphemeralArchiveEntries?: number
   orca?: Pick<OrcaWorkerApi, 'host'>
   discoveredPaths?: DiscoveredSourcePath[]
   adapters?: readonly UsageAdapter[]
@@ -113,9 +256,22 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     platform,
     settings,
     cache,
+    previousCacheForArchive,
+    ephemeralArchive,
+    maxEphemeralArchiveEntries = MAX_EPHEMERAL_ARCHIVE_ENTRIES,
     orca,
     adapters = ALL_LOCAL_ADAPTERS
   } = options
+
+  const archiveSourceCache = previousCacheForArchive ?? cache
+  // Preserve all entries from any previously staged Phase-1 generation without premature eviction;
+  // bounded MAX_EPHEMERAL_ARCHIVE_ENTRIES eviction is applied only when building the Phase-3 archive.
+  const initialEphemeralArchive = sanitizeEphemeralArchive(ephemeralArchive, Infinity)
+  let preDeleteEphemeralArchive: EphemeralSessionArchive = { ...initialEphemeralArchive }
+  let nextEphemeralArchive: EphemeralSessionArchive = { ...initialEphemeralArchive }
+  let ephemeralArchiveAdditionsChanged = false
+  let ephemeralArchiveDeletionsPending = false
+  let ephemeralArchiveChanged = false
 
   const discovered =
     options.discoveredPaths ??
@@ -185,8 +341,39 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     enrichmentPromise
   ])
 
+  let antigravityScanEnabled = false
+  const liveAntigravityFileKeys = new Set<string>()
+  const liveAntigravitySessionIds = new Set<string>()
+  const liveAntigravityCoverage = new Map<string, SessionCoverage>()
+  let antigravitySourceStatus: SourceStatus | null = null
+
+  const addLiveAntigravityCoverage = (bucket: AggregatedBucket): void => {
+    const tokens = bucketTotalTokens(bucket)
+    for (const sid of bucket.sessionIds) {
+      liveAntigravitySessionIds.add(sid)
+      const prev = liveAntigravityCoverage.get(sid)
+      if (prev) {
+        prev.totalTokens += tokens
+        prev.turns += bucket.turns
+      } else {
+        liveAntigravityCoverage.set(sid, { totalTokens: tokens, turns: bucket.turns })
+      }
+    }
+  }
+
   for (const item of adapterResults) {
     if (!item.enabled || !item.result) {
+      // Preserve prior cache entries (especially antigravity::orca::*) while a provider is disabled;
+      // display suppression happens strictly at aggregation/output time, never by destroying cache/archive.
+      const providerPrefix = `${item.adapter.provider}::`
+      for (const [key, entry] of Object.entries(archiveSourceCache)) {
+        if (
+          key.startsWith(providerPrefix) ||
+          (item.adapter.provider === 'antigravity' && key.startsWith('ag-sum::'))
+        ) {
+          nextCache[key] = entry
+        }
+      }
       sources.push({
         provider: item.adapter.provider,
         label: item.adapter.label,
@@ -210,36 +397,307 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
     }
 
     const res = item.result
-    // Preserve unchanged cache entries that still exist, plus newly parsed ones
-    for (const key of res.activeFileKeys) {
-      if (res.updatedCacheEntries[key]) {
-        nextCache[key] = res.updatedCacheEntries[key]!
-      } else if (cache[key]) {
-        nextCache[key] = cache[key]!
-      }
+    const isAntigravity = res.provider === 'antigravity'
+    if (isAntigravity) {
+      antigravityScanEnabled = true
     }
 
     const freshBuckets = recordsToCompactBuckets(res.records, { splitBySession: true })
-    const combined = [...res.cachedBuckets, ...freshBuckets]
+    let combined = [...res.cachedBuckets, ...freshBuckets]
+    const parsedLiveSessionIds = new Set<string>()
     for (const b of combined) {
-      rawBuckets.push(b)
-      for (const sid of b.sessionIds) coveredSessionIds.add(sid)
+      for (const sid of b.sessionIds) {
+        parsedLiveSessionIds.add(sid)
+      }
     }
 
-    sources.push({
+    const failedFileKeys = new Set(res.failedFileKeys ?? [])
+    const recoveredSessionIds = new Set<string>()
+    const downgradedSamePathSessionIds = new Set<string>()
+    const upgradedSamePathBuckets: AggregatedBucket[] = []
+
+    // Preserve unchanged cache entries that still exist, newly parsed ones,
+    // prior cached entries for active files that failed/were unreadable (including on Full Rescan),
+    // and fuller prior snapshots when an ephemeral antigravity::orca::* DB is partially rewritten or emptied.
+    for (const key of res.activeFileKeys) {
+      if (isAntigravity) liveAntigravityFileKeys.add(key)
+      if (res.updatedCacheEntries[key]) {
+        const freshEntry = res.updatedCacheEntries[key]!
+        const priorEntry = cache[key] ?? archiveSourceCache[key]
+        if (
+          isAntigravity &&
+          isEphemeralAntigravityCacheKey(key) &&
+          priorEntry &&
+          priorEntry.buckets.length > 0
+        ) {
+          const freshCov = computeBucketsCoverage(freshEntry.buckets)
+          const priorCov = computeBucketsCoverage(priorEntry.buckets)
+          if (!liveCoversArchived(freshCov, priorCov)) {
+            nextCache[key] = {
+              ...freshEntry,
+              sessionCount: priorEntry.sessionCount,
+              buckets: priorEntry.buckets,
+              warnings: priorEntry.warnings
+            }
+            for (const b of freshEntry.buckets) {
+              for (const sid of b.sessionIds) downgradedSamePathSessionIds.add(sid)
+            }
+            for (const b of priorEntry.buckets) {
+              upgradedSamePathBuckets.push(b)
+              for (const sid of b.sessionIds) {
+                downgradedSamePathSessionIds.add(sid)
+                if (!parsedLiveSessionIds.has(sid)) {
+                  recoveredSessionIds.add(sid)
+                }
+              }
+            }
+            continue
+          }
+        }
+        nextCache[key] = freshEntry
+      } else if (cache[key]) {
+        const prevEntry = cache[key]!
+        nextCache[key] = prevEntry
+        if (failedFileKeys.has(key)) {
+          for (const b of prevEntry.buckets) {
+            if (b.sessionIds.some((sid) => parsedLiveSessionIds.has(sid))) continue
+            combined.push(b)
+            for (const sid of b.sessionIds) recoveredSessionIds.add(sid)
+          }
+        }
+      } else if (
+        (failedFileKeys.has(key) || isEphemeralAntigravityCacheKey(key)) &&
+        archiveSourceCache[key]
+      ) {
+        const prevEntry = archiveSourceCache[key]!
+        nextCache[key] = prevEntry
+        for (const b of prevEntry.buckets) {
+          if (b.sessionIds.some((sid) => parsedLiveSessionIds.has(sid))) continue
+          combined.push(b)
+          for (const sid of b.sessionIds) recoveredSessionIds.add(sid)
+        }
+      }
+    }
+
+    if (downgradedSamePathSessionIds.size > 0) {
+      combined = combined.filter(
+        (b) =>
+          !(
+            b.sessionIds.length > 0 &&
+            b.sessionIds.every((sid) => downgradedSamePathSessionIds.has(sid))
+          )
+      )
+      combined.push(...upgradedSamePathBuckets)
+    }
+
+    for (const b of combined) {
+      rawBuckets.push(b)
+      for (const sid of b.sessionIds) {
+        coveredSessionIds.add(sid)
+      }
+      if (isAntigravity) {
+        addLiveAntigravityCoverage(b)
+      }
+    }
+
+    const statusEntry: SourceStatus = {
       provider: res.provider,
       label: item.adapter.label,
       enabled: true,
       discoveredPaths: res.pathHealth,
       fileCount: res.fileCount,
-      sessionCount: res.sessionCount,
+      sessionCount: res.sessionCount + recoveredSessionIds.size,
       lastScanAt: now,
       warnings: res.warnings
-    })
+    }
+    if (isAntigravity) {
+      antigravitySourceStatus = statusEntry
+    }
+    sources.push(statusEntry)
+  }
+
+  // If antigravity was disabled or omitted from adapter list, ensure any ephemeral Orca cache entries remain intact
+  if (!antigravityScanEnabled) {
+    for (const [key, entry] of Object.entries(archiveSourceCache)) {
+      if (isEphemeralAntigravityCacheKey(key) && !(key in nextCache)) {
+        nextCache[key] = entry
+      }
+    }
   }
 
   // Enrich local buckets with Orca project names, branches, and 'orca' origin attribution
   const enrichedLocalBuckets = enrichBucketsWithOrca(rawBuckets, enrichment, platform)
+
+  // Persistent read-only archive for vanished Orca Antigravity ephemeral session directories
+  // (%APPDATA%/orca/agy-sessions/<hash>), which Orca deletes when workers/worktrees are cleaned up.
+  const archivedAntigravityBuckets: AggregatedBucket[] = []
+  const supersededLiveAntigravitySessionIds = new Set<string>()
+  if (antigravityScanEnabled) {
+    const sumLiveCoverageForSids = (sids: ReadonlySet<string>): SessionCoverage => {
+      let totalTokens = 0
+      let turns = 0
+      for (const sid of sids) {
+        const cov = liveAntigravityCoverage.get(sid)
+        if (cov) {
+          totalTokens += cov.totalTokens
+          turns += cov.turns
+        }
+      }
+      return { totalTokens, turns }
+    }
+
+    const collectEntrySids = (
+      archivedSid: string,
+      entry: ArchivedEphemeralSession
+    ): Set<string> => {
+      const sids = new Set<string>([archivedSid])
+      for (const b of entry.buckets) {
+        for (const sid of b.sessionIds) sids.add(sid)
+      }
+      return sids
+    }
+
+    // 1. Promote newly vanished antigravity::orca::* cache entries into the working archive FIRST
+    //    (picking the richest coverage between existing archive and newly vanished cache for each sid)
+    //    BEFORE computing live-vs-archive supersession or Phase-3 deletions.
+    const vanishedBySession = new Map<string, AggregatedBucket[]>()
+    for (const [cacheKey, entry] of Object.entries(archiveSourceCache)) {
+      if (!isEphemeralAntigravityCacheKey(cacheKey)) continue
+      if (liveAntigravityFileKeys.has(cacheKey)) continue
+      if (!entry || !Array.isArray(entry.buckets) || entry.buckets.length === 0) continue
+
+      // Group buckets within this vanished file by sessionId
+      const fileBucketsBySession = new Map<string, AggregatedBucket[]>()
+      for (const rawBucket of entry.buckets) {
+        const clean = sanitizeArchivedBucket(rawBucket)
+        if (!clean) continue
+        const primarySid = clean.sessionIds[0]!
+        if (!primarySid || FORBIDDEN_ARCHIVE_KEYS.has(primarySid)) continue
+        const list = fileBucketsBySession.get(primarySid)
+        if (list) list.push(clean)
+        else fileBucketsBySession.set(primarySid, [clean])
+      }
+
+      for (const [sid, fileBuckets] of fileBucketsBySession.entries()) {
+        const fileCov = computeBucketsCoverage(fileBuckets)
+        const liveCov = liveAntigravityCoverage.get(sid)
+        if (liveCov && liveCoversArchived(liveCov, fileCov)) {
+          continue
+        }
+        const existingVanished = vanishedBySession.get(sid)
+        if (
+          !existingVanished ||
+          isRicherCoverage(fileCov, computeBucketsCoverage(existingVanished))
+        ) {
+          vanishedBySession.set(sid, fileBuckets)
+        }
+      }
+    }
+
+    for (const [sid, vanishedBuckets] of vanishedBySession.entries()) {
+      const enrichedVanished = mergeBuckets(
+        enrichBucketsWithOrca(vanishedBuckets, enrichment, platform).map((b) => ({
+          ...b,
+          origin: 'orca' as const
+        }))
+      )
+      const vanishedCov = computeBucketsCoverage(enrichedVanished)
+      const liveCov = liveAntigravityCoverage.get(sid)
+      if (liveCov && liveCoversArchived(liveCov, vanishedCov)) {
+        continue
+      }
+      const prevArchived = preDeleteEphemeralArchive[sid]
+      if (
+        !prevArchived ||
+        isRicherCoverage(vanishedCov, computeBucketsCoverage(prevArchived.buckets))
+      ) {
+        preDeleteEphemeralArchive[sid] = {
+          archivedAt: now,
+          buckets: enrichedVanished
+        }
+        ephemeralArchiveAdditionsChanged = true
+      }
+    }
+
+    // 2. Compute live-vs-archive supersession against the POST-PROMOTION working archive
+    //    so a promoted richer snapshot (e.g. 150) is never superseded/deleted by a smaller live mirror (e.g. 120).
+    //    Keep preDeleteEphemeralArchive completely uncapped for Phase 1 so superseded entries are never
+    //    evicted before Phase 2 durably commits fileScanCache.
+    const supersededArchivedSids = new Set<string>()
+    for (const [archivedSid, entry] of Object.entries(preDeleteEphemeralArchive)) {
+      const entrySids = collectEntrySids(archivedSid, entry)
+      const overlappingLive = new Set<string>()
+      for (const sid of entrySids) {
+        if (liveAntigravitySessionIds.has(sid)) overlappingLive.add(sid)
+      }
+      if (overlappingLive.size === 0) continue
+
+      const archivedCov = computeBucketsCoverage(entry.buckets)
+      const liveCov = sumLiveCoverageForSids(overlappingLive)
+      if (liveCoversArchived(liveCov, archivedCov)) {
+        supersededArchivedSids.add(archivedSid)
+      }
+    }
+
+    // 3. Build final Phase-3 post-delete archive (removing superseded entries and applying the bounded cap).
+    const postDeleteArchive: EphemeralSessionArchive = {}
+    for (const [sid, entry] of Object.entries(preDeleteEphemeralArchive)) {
+      if (supersededArchivedSids.has(sid)) continue
+      postDeleteArchive[sid] = entry
+    }
+    const cappedFinal = capEphemeralArchive(postDeleteArchive, maxEphemeralArchiveEntries)
+    nextEphemeralArchive = cappedFinal.archive
+    ephemeralArchiveDeletionsPending =
+      supersededArchivedSids.size > 0 ||
+      cappedFinal.evicted ||
+      Object.keys(nextEphemeralArchive).length < Object.keys(preDeleteEphemeralArchive).length
+    ephemeralArchiveChanged = ephemeralArchiveAdditionsChanged || ephemeralArchiveDeletionsPending
+
+    // 4. Emit archived vanished Orca Antigravity buckets.
+    //    If a smaller live mirror shares sessionId with a fuller archived snapshot,
+    //    emit ONLY the fuller archived copy and suppress the smaller live copy (zero double-counting).
+    const emittedNonLiveArchivedSessions = new Set<string>()
+    for (const [sid, entry] of Object.entries(nextEphemeralArchive)) {
+      const entrySids = collectEntrySids(sid, entry)
+      const overlappingLive = new Set<string>()
+      for (const id of entrySids) {
+        if (liveAntigravitySessionIds.has(id)) overlappingLive.add(id)
+      }
+      if (overlappingLive.size > 0) {
+        const archivedCov = computeBucketsCoverage(entry.buckets)
+        const liveCov = sumLiveCoverageForSids(overlappingLive)
+        if (liveCoversArchived(liveCov, archivedCov)) {
+          continue
+        }
+        for (const liveSid of overlappingLive) {
+          supersededLiveAntigravitySessionIds.add(liveSid)
+        }
+      } else {
+        emittedNonLiveArchivedSessions.add(sid)
+      }
+      const enrichedEntry = enrichBucketsWithOrca(entry.buckets, enrichment, platform)
+      archivedAntigravityBuckets.push(...enrichedEntry)
+      coveredSessionIds.add(sid)
+      for (const b of enrichedEntry) {
+        for (const id of b.sessionIds) coveredSessionIds.add(id)
+      }
+    }
+    if (antigravitySourceStatus && emittedNonLiveArchivedSessions.size > 0) {
+      antigravitySourceStatus.sessionCount += emittedNonLiveArchivedSessions.size
+    }
+  }
+
+  const finalLocalBuckets =
+    supersededLiveAntigravitySessionIds.size > 0
+      ? enrichedLocalBuckets.filter(
+          (b) =>
+            !(
+              b.provider === 'antigravity' &&
+              b.sessionIds.length > 0 &&
+              b.sessionIds.every((id) => supersededLiveAntigravitySessionIds.has(id))
+            )
+        )
+      : enrichedLocalBuckets
 
   // Add Orca fallback summary buckets for agents not covered by dedicated local adapters
   const fallback = buildOrcaFallbackBuckets({
@@ -250,12 +708,21 @@ export async function runLocalScan(options: RunLocalScanOptions): Promise<LocalS
   })
   sources.push(fallback.sourceStatus)
 
-  const mergedBuckets = mergeBuckets([...enrichedLocalBuckets, ...fallback.buckets])
+  const mergedBuckets = mergeBuckets([
+    ...finalLocalBuckets,
+    ...archivedAntigravityBuckets,
+    ...fallback.buckets
+  ])
 
   return {
     buckets: mergedBuckets,
     sources,
     updatedCache: nextCache,
+    preDeleteEphemeralArchive,
+    ephemeralArchiveAdditionsChanged,
+    updatedEphemeralArchive: nextEphemeralArchive,
+    ephemeralArchiveDeletionsPending,
+    ephemeralArchiveChanged,
     lastScanAt: now
   }
 }
@@ -381,10 +848,10 @@ export function buildPeerUsageResponse(options: {
     sessions: 0
   }
   const sessionSet = new Set<string>()
-  const byProvider: Record<string, number> = {}
-  const byModel: Record<string, number> = {}
-  const byOrigin: Record<string, number> = {}
-  const byProject: Record<string, number> = {}
+  const byProviderMap = new Map<string, number>()
+  const byModelMap = new Map<string, number>()
+  const byOriginMap = new Map<string, number>()
+  const byProjectMap = new Map<string, number>()
 
   for (const b of filtered) {
     const t = bucketTotalTokens(b)
@@ -397,10 +864,10 @@ export function buildPeerUsageResponse(options: {
     totals.turns += b.turns
     for (const sid of b.sessionIds) sessionSet.add(sid)
 
-    byProvider[b.provider] = (byProvider[b.provider] ?? 0) + t
-    byModel[b.model] = (byModel[b.model] ?? 0) + t
-    byOrigin[b.origin] = (byOrigin[b.origin] ?? 0) + t
-    byProject[b.projectName] = (byProject[b.projectName] ?? 0) + t
+    byProviderMap.set(b.provider, (byProviderMap.get(b.provider) ?? 0) + t)
+    byModelMap.set(b.model, (byModelMap.get(b.model) ?? 0) + t)
+    byOriginMap.set(b.origin, (byOriginMap.get(b.origin) ?? 0) + t)
+    byProjectMap.set(b.projectName, (byProjectMap.get(b.projectName) ?? 0) + t)
   }
   totals.sessions = sessionSet.size
 
@@ -414,10 +881,10 @@ export function buildPeerUsageResponse(options: {
     range: { from, to },
     buckets: filtered,
     totals,
-    byProvider,
-    byModel,
-    byOrigin,
-    byProject
+    byProvider: counterMapToRecord(byProviderMap),
+    byModel: counterMapToRecord(byModelMap),
+    byOrigin: counterMapToRecord(byOriginMap),
+    byProject: counterMapToRecord(byProjectMap)
   }
 }
 
@@ -678,7 +1145,7 @@ export function buildDashboardSnapshot(options: {
 
       return {
         provider: p.provider,
-        label: PROVIDER_LABELS[p.provider],
+        label: formatProviderLabel(p.provider),
         totalTokens: bucketTotalTokens(p),
         inputTokens: p.inputTokens,
         cacheReadTokens: p.cacheReadTokens,

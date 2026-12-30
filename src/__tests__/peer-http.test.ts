@@ -1,7 +1,7 @@
 import http from 'node:http'
 import type os from 'node:os'
 import { assert, describe, test } from 'orca/testing'
-import { PLUGIN_VERSION, buildPeerUsageResponse } from '../aggregator.ts'
+import { PLUGIN_VERSION, buildDashboardSnapshot, buildPeerUsageResponse } from '../aggregator.ts'
 import { assertStrictJson } from '../json.ts'
 import {
   type CachedPeerSnapshot,
@@ -15,13 +15,16 @@ import {
   pullRemotePeers,
   resolveOrcaCliCandidates,
   testPeerConnection,
-  validateAndSanitizePeerUsageResponse
+  validateAndSanitizePeerUsageResponse,
+  validatePeerUsageResponseDetailed
 } from '../peer-client.ts'
 import {
   PeerHttpServer,
   detectSuggestedBindHosts,
   normalizeBindHost
 } from '../peer-server.ts'
+import { cloneDefaultPricing } from '../pricing.ts'
+import { formatProviderLabel, isValidRemoteProviderId } from '../providers.ts'
 import type { AggregatedBucket } from '../types.ts'
 import { deduplicateRemoteMachineBuckets, validateRemotePeer } from '../worker.ts'
 
@@ -487,5 +490,255 @@ describe('Peer HTTP server & client', () => {
 
     // Empty network interfaces still yield 0.0.0.0 and 127.0.0.1
     assert.deepEqual(detectSuggestedBindHosts({}), ['0.0.0.0', '127.0.0.1'])
+  })
+
+  test('accepts forward-compatible unknown remote provider IDs, rejects unsafe keys, surfaces detailed validation errors, and formats fallback labels', async () => {
+    // 1. Remote provider ID validation
+    assert.equal(isValidRemoteProviderId('codex'), true)
+    assert.equal(isValidRemoteProviderId('windsurf'), true)
+    assert.equal(isValidRemoteProviderId('future-agent_v2'), true)
+    assert.equal(isValidRemoteProviderId('__proto__'), false)
+    assert.equal(isValidRemoteProviderId('constructor'), false)
+    assert.equal(isValidRemoteProviderId('prototype'), false)
+    assert.equal(isValidRemoteProviderId('toString'), false)
+    assert.equal(isValidRemoteProviderId('Bad Space'), false)
+    assert.equal(isValidRemoteProviderId('UPPERCASE'), false)
+    assert.equal(isValidRemoteProviderId('../etc'), false)
+    assert.equal(isValidRemoteProviderId('<script>'), false)
+    assert.equal(isValidRemoteProviderId(''), false)
+    assert.equal(isValidRemoteProviderId('a'.repeat(65)), false)
+
+    // 2. Fallback display labels
+    assert.equal(formatProviderLabel('antigravity'), 'Antigravity')
+    assert.equal(formatProviderLabel('zcode'), 'GLM / ZCode')
+    assert.equal(formatProviderLabel('windsurf'), 'Windsurf')
+    assert.equal(formatProviderLabel('future-agent_v2'), 'Future Agent V2')
+    assert.equal(formatProviderLabel(''), 'Unknown Provider')
+
+    // 3. Detailed validation accepts unknown safe provider and rejects unsafe/malformed payloads with field-level reason
+    const futurePayload = {
+      machineId: 'peer-future-1',
+      alias: 'Newer Machine',
+      platform: 'darwin',
+      buckets: [
+        {
+          day: '2026-12-30',
+          hour: 10,
+          provider: 'future-agent_v2',
+          origin: 'external',
+          model: 'future-model-1',
+          sessionIds: ['s-fut-1'],
+          inputTokens: 4000,
+          cacheReadTokens: 6000,
+          cacheWriteTokens: 0,
+          outputTokens: 1000,
+          reasoningTokens: 500,
+          turns: 2,
+          firstTimestampMs: 1798624800000,
+          lastTimestampMs: 1798624900000
+        }
+      ]
+    }
+    const okRes = validatePeerUsageResponseDetailed(futurePayload)
+    assert.equal(okRes.ok, true)
+    if (okRes.ok) {
+      assert.equal(okRes.response.buckets[0]!.provider, 'future-agent_v2')
+      // Verify dashboard snapshot renders fallback label cleanly with strict JSON
+      const snap = buildDashboardSnapshot({
+        query: { range: 'all', machineId: 'all', origin: 'all', includeSubagents: true },
+        localMachine: {
+          machineId: 'local-1',
+          alias: 'Local',
+          platform: 'win32',
+          isLocal: true,
+          status: 'online',
+          lastSyncedAt: 1798624900000
+        },
+        machineBuckets: [
+          {
+            machine: {
+              machineId: 'peer-future-1',
+              alias: 'Newer Machine',
+              platform: 'darwin',
+              isLocal: false,
+              status: 'online',
+              lastSyncedAt: 1798624900000
+            },
+            buckets: okRes.response.buckets
+          }
+        ],
+        sources: [],
+        peerServer: {
+          enabled: false,
+          running: false,
+          host: '127.0.0.1',
+          port: 17831,
+          hasToken: false,
+          state: 'stopped',
+          suggestedHosts: ['127.0.0.1']
+        },
+        peers: [],
+        pricing: cloneDefaultPricing(),
+        settings: {
+          machineAlias: 'Local',
+          enableAntigravity: true,
+          enableCodex: true,
+          enableKimi: true,
+          enableClaude: true,
+          disabledProviders: [],
+          enableWslScan: false,
+          showCostEstimates: false,
+          showCostInStatusBar: false,
+          refreshIntervalSec: 120,
+          customPaths: [],
+          peerServerEnabled: false,
+          peerServerHost: '127.0.0.1',
+          peerServerPort: 17831,
+          remotePeers: []
+        },
+        lastScanAt: 1798624900000,
+        secretsProtection: 'os-keyring',
+        isWindows: true,
+        nowMs: 1798624900000
+      })
+      assertStrictJson(snap, 'dashboardSnapshot.unknownRemoteProvider')
+      assert.equal(snap.providers.length, 1)
+      assert.equal(snap.providers[0]!.provider, 'future-agent_v2')
+      assert.equal(snap.providers[0]!.label, 'Future Agent V2')
+      assert.equal(snap.providers[0]!.totalTokens, 11_500)
+    }
+
+    // 4. Reject prototype-pollution provider key with explicit field-level reason over HTTP
+    const badServer = http.createServer((_req, res) => {
+      const payload = JSON.stringify({
+        machineId: 'peer-bad',
+        alias: 'Bad Peer',
+        platform: 'linux',
+        buckets: [
+          {
+            day: '2026-12-30',
+            hour: 10,
+            provider: 'constructor',
+            origin: 'orca',
+            model: 'm1',
+            sessionIds: ['s1'],
+            inputTokens: 100,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            turns: 1,
+            firstTimestampMs: 1000,
+            lastTimestampMs: 1000
+          }
+        ]
+      })
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+      res.end(payload)
+    })
+    await new Promise<void>((resolve) => badServer.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const addr = badServer.address() as { port: number }
+      const syncBad = await pullRemotePeers({
+        peers: [{ id: 'p-bad', name: 'Bad Peer', baseUrl: `http://127.0.0.1:${addr.port}`, enabled: true }],
+        token: 'tok',
+        storage: { async getCached() { return null }, async setCached() {} }
+      })
+      assert.equal(syncBad.statuses[0]!.status, 'error')
+      assert.ok(syncBad.statuses[0]!.error?.includes('Invalid /v1/usage response payload:'))
+      assert.ok(syncBad.statuses[0]!.error?.includes('bucket[0].provider'))
+      assert.ok(syncBad.statuses[0]!.error?.includes('constructor'))
+    } finally {
+      await new Promise<void>((resolve) => badServer.close(() => resolve()))
+    }
+  })
+
+  test('strictly rejects impossible calendar dates, reversed timestamps, and non-boolean isSubagent with indexed field paths (P2-7)', () => {
+    const baseBucket = {
+      day: '2026-12-30',
+      hour: 10,
+      provider: 'codex',
+      origin: 'orca',
+      model: 'gpt-5',
+      isSubagent: false,
+      sessionIds: ['s1'],
+      inputTokens: 100,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 50,
+      reasoningTokens: 0,
+      turns: 1,
+      firstTimestampMs: 1_798_624_800_000,
+      lastTimestampMs: 1_798_624_900_000
+    }
+
+    const wrap = (buckets: unknown[], extra: Record<string, unknown> = {}) => ({
+      machineId: 'peer-strict',
+      alias: 'Strict Peer',
+      platform: 'darwin',
+      buckets,
+      ...extra
+    })
+
+    // Valid baseline (and leap-year date) passes
+    const validRes = validatePeerUsageResponseDetailed(
+      wrap([baseBucket, { ...baseBucket, day: '2024-02-29', isSubagent: true }])
+    )
+    assert.equal(validRes.ok, true)
+
+    // Impossible date 2026-99-99
+    const badDate1 = validatePeerUsageResponseDetailed(
+      wrap([baseBucket, { ...baseBucket, day: '2026-99-99' }])
+    )
+    assert.equal(badDate1.ok, false)
+    if (!badDate1.ok) {
+      assert.ok(badDate1.error.includes('bucket[1].day'))
+      assert.ok(badDate1.error.includes('2026-99-99'))
+    }
+
+    // Invalid calendar date 2026-02-30 (and non-leap 2026-02-29)
+    for (const badDay of ['2026-02-30', '2026-02-29', '2026-04-31', '2026-00-10']) {
+      const res = validatePeerUsageResponseDetailed(wrap([{ ...baseBucket, day: badDay }]))
+      assert.equal(res.ok, false, `Expected ${badDay} to be rejected`)
+      if (!res.ok) {
+        assert.ok(res.error.includes('bucket[0].day'))
+      }
+    }
+
+    // Reversed timestamps (lastTimestampMs < firstTimestampMs)
+    const reversedTs = validatePeerUsageResponseDetailed(
+      wrap([{ ...baseBucket, firstTimestampMs: 5000, lastTimestampMs: 4000 }])
+    )
+    assert.equal(reversedTs.ok, false)
+    if (!reversedTs.ok) {
+      assert.ok(reversedTs.error.includes('bucket[0].lastTimestampMs'))
+      assert.ok(reversedTs.error.includes('firstTimestampMs'))
+    }
+
+    // String "false" for isSubagent must NOT be coerced to true; must be rejected
+    const strFalse = validatePeerUsageResponseDetailed(
+      wrap([{ ...baseBucket, isSubagent: 'false' }])
+    )
+    assert.equal(strFalse.ok, false)
+    if (!strFalse.ok) {
+      assert.ok(strFalse.error.includes('bucket[0].isSubagent'))
+      assert.ok(strFalse.error.includes('boolean'))
+    }
+
+    // Numeric 0 / null for isSubagent also rejected
+    const numSub = validatePeerUsageResponseDetailed(wrap([{ ...baseBucket, isSubagent: 0 }]))
+    assert.equal(numSub.ok, false)
+    if (!numSub.ok) {
+      assert.ok(numSub.error.includes('bucket[0].isSubagent'))
+    }
+
+    // Reversed top-level range rejected
+    const reversedRange = validatePeerUsageResponseDetailed(
+      wrap([baseBucket], { range: { from: 9000, to: 1000 } })
+    )
+    assert.equal(reversedRange.ok, false)
+    if (!reversedRange.ok) {
+      assert.ok(reversedRange.error.includes('range.to'))
+    }
   })
 })

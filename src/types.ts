@@ -1,6 +1,6 @@
-import type { LocalProviderId, ProviderId } from './providers.ts'
+import type { KnownProviderId, LocalProviderId, ProviderId } from './providers.ts'
 
-export type { LocalProviderId, ProviderId }
+export type { KnownProviderId, LocalProviderId, ProviderId }
 export type UsageOrigin = 'orca' | 'external'
 export type UsageGranularity = 'turn' | 'summary'
 export type TimeRangeId = 'today' | '7d' | '30d' | '90d' | 'all'

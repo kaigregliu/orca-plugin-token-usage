@@ -183,39 +183,54 @@
             </div>
             <div id="peerServerError" class="alert-warn hidden"></div>
 
-            <div class="subsection">
-              <div class="row-between">
-                <h3>Shared Bearer Token (Encrypted Secrets)</h3>
-                <span id="tokenStatusBadge" class="badge badge-muted">Not Set</span>
-              </div>
-              <div class="token-sync-notice" role="note">
-                <svg class="token-sync-notice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10" />
-                  <path d="M12 16v-4" />
-                  <path d="M12 8h.01" />
-                </svg>
-                <div>
-                  <strong>Same token required on every machine</strong> — click <strong>Generate</strong> on ONE machine, copy it, and paste the exact same token into all other machines.
-                </div>
-              </div>
+            <div class="subsection token-subsection">
+              <h3 class="token-section-heading">
+                <button
+                  id="btnToggleTokenSection"
+                  class="token-section-toggle"
+                  type="button"
+                  aria-expanded="true"
+                  aria-controls="tokenSectionBody"
+                >
+                  <span class="token-section-title">
+                    <svg class="token-section-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M6 4l4 4-4 4" />
+                    </svg>
+                    <span>Shared Bearer Token (Encrypted Secrets)</span>
+                  </span>
+                  <span id="tokenStatusBadge" class="badge badge-muted">Not Set</span>
+                </button>
+              </h3>
               <div id="secretsUnavailableWarn" class="alert-warn hidden">
                 OS keyring is unavailable on this host; secrets cannot be saved at rest.
               </div>
-              <div class="inline-form">
-                <input id="inputBearerToken" class="input-ctrl" type="password" placeholder="Paste shared Bearer token" autocomplete="off" />
-                <button id="btnSaveToken" class="btn btn-secondary btn-sm" type="button">Save Token</button>
-                <button id="btnGenerateToken" class="btn btn-ghost btn-sm" type="button">Generate</button>
-                <button id="btnCopyGeneratedToken" class="btn btn-ghost btn-sm hidden" type="button">Copy</button>
-              </div>
-              <div id="generatedTokenBanner" class="generated-token-banner hidden" role="status" aria-live="polite">
-                <div class="generated-token-banner-text">
-                  <div class="generated-token-banner-title">New token generated &amp; saved on this machine</div>
-                  <div>Copy this exact token now and paste it into your other Orca machines so they match.</div>
-                  <input id="generatedTokenDisplay" class="input-ctrl mono generated-token-input" type="text" readonly aria-label="Generated Bearer token" />
+              <div id="tokenSectionBody" class="token-section-body">
+                <div class="token-sync-notice" role="note">
+                  <svg class="token-sync-notice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M12 16v-4" />
+                    <path d="M12 8h.01" />
+                  </svg>
+                  <div>
+                    <strong>Same token required on every machine</strong> — click <strong>Generate</strong> on ONE machine, copy it, and paste the exact same token into all other machines.
+                  </div>
                 </div>
-                <button id="btnCopyGeneratedBannerToken" class="btn btn-primary btn-sm" type="button">Copy Token</button>
+                <div class="inline-form">
+                  <input id="inputBearerToken" class="input-ctrl" type="password" placeholder="Paste shared Bearer token" autocomplete="off" />
+                  <button id="btnSaveToken" class="btn btn-secondary btn-sm" type="button">Save Token</button>
+                  <button id="btnGenerateToken" class="btn btn-ghost btn-sm" type="button">Generate</button>
+                  <button id="btnCopyGeneratedToken" class="btn btn-ghost btn-sm hidden" type="button">Copy</button>
+                </div>
+                <div id="generatedTokenBanner" class="generated-token-banner hidden" role="status" aria-live="polite">
+                  <div class="generated-token-banner-text">
+                    <div class="generated-token-banner-title">New token generated &amp; saved on this machine</div>
+                    <div>Copy this exact token now and paste it into your other Orca machines so they match.</div>
+                    <input id="generatedTokenDisplay" class="input-ctrl mono generated-token-input" type="text" readonly aria-label="Generated Bearer token" />
+                  </div>
+                  <button id="btnCopyGeneratedBannerToken" class="btn btn-primary btn-sm" type="button">Copy Token</button>
+                </div>
+                <div class="muted-xs">Clicking <strong>Save Server</strong> also saves any new Bearer token entered here.</div>
               </div>
-              <div class="muted-xs">Clicking <strong>Save Server</strong> also saves any new Bearer token entered here.</div>
             </div>
           </div>
 

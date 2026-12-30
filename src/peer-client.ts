@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { VALID_PROVIDERS } from './providers.ts'
+import { isValidRemoteProviderId } from './providers.ts'
 import type {
   AggregatedBucket,
   DiscoveredOrcaPeer,
@@ -133,43 +133,139 @@ function isFiniteNonNeg(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0
 }
 
-export function sanitizeRemoteBucket(raw: unknown): AggregatedBucket | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+function isValidIsoCalendarDate(val: unknown): val is string {
+  if (typeof val !== 'string' || !DAY_RE.test(val)) return false
+  const year = Number(val.slice(0, 4))
+  const month = Number(val.slice(5, 7))
+  const day = Number(val.slice(8, 10))
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false
+  const parsed = new Date(Date.UTC(year, month - 1, day))
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  )
+}
+
+function summarizeValueForError(val: unknown): string {
+  if (typeof val === 'string') {
+    const clipped = val.length > 40 ? `${val.slice(0, 40)}…` : val
+    return JSON.stringify(clipped)
+  }
+  if (val === null) return 'null'
+  if (val === undefined) return 'undefined'
+  return typeof val
+}
+
+export function validateRemoteBucketWithReason(
+  raw: unknown
+): { ok: true; bucket: AggregatedBucket } | { ok: false; field?: string; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'must be a plain object' }
+  }
   const o = raw as Record<string, unknown>
 
-  if (typeof o.day !== 'string' || !DAY_RE.test(o.day)) return null
+  if (!isValidIsoCalendarDate(o.day)) {
+    return { ok: false, field: 'day', error: `is invalid (${summarizeValueForError(o.day)})` }
+  }
   if (
     typeof o.hour !== 'number' ||
     !Number.isInteger(o.hour) ||
     o.hour < 0 ||
     o.hour > 23
   ) {
-    return null
+    return { ok: false, field: 'hour', error: 'must be an integer between 0 and 23' }
   }
-  if (typeof o.provider !== 'string' || !VALID_PROVIDERS.has(o.provider as ProviderId)) {
-    return null
+  if (!isValidRemoteProviderId(o.provider)) {
+    return {
+      ok: false,
+      field: 'provider',
+      error: `is invalid (${summarizeValueForError(o.provider)})`
+    }
   }
   if (typeof o.origin !== 'string' || !VALID_ORIGINS.has(o.origin as UsageOrigin)) {
-    return null
+    return {
+      ok: false,
+      field: 'origin',
+      error: `is invalid (${summarizeValueForError(o.origin)})`
+    }
   }
-  if (typeof o.model !== 'string' || !o.model.trim()) return null
-  if (!Array.isArray(o.sessionIds)) return null
+  if (typeof o.model !== 'string' || !o.model.trim()) {
+    return { ok: false, field: 'model', error: 'must be a non-empty string' }
+  }
+  if (o.isSubagent !== undefined && typeof o.isSubagent !== 'boolean') {
+    return {
+      ok: false,
+      field: 'isSubagent',
+      error: `must be a boolean (${summarizeValueForError(o.isSubagent)})`
+    }
+  }
+  if (o.env !== undefined && typeof o.env !== 'string') {
+    return {
+      ok: false,
+      field: 'env',
+      error: `must be a string (${summarizeValueForError(o.env)})`
+    }
+  }
+  if (o.projectName !== undefined && typeof o.projectName !== 'string') {
+    return {
+      ok: false,
+      field: 'projectName',
+      error: `must be a string (${summarizeValueForError(o.projectName)})`
+    }
+  }
+  if (o.branch !== undefined && typeof o.branch !== 'string') {
+    return {
+      ok: false,
+      field: 'branch',
+      error: `must be a string (${summarizeValueForError(o.branch)})`
+    }
+  }
+  if (
+    o.granularity !== undefined &&
+    (typeof o.granularity !== 'string' ||
+      !VALID_GRANULARITIES.has(o.granularity as UsageGranularity))
+  ) {
+    return {
+      ok: false,
+      field: 'granularity',
+      error: `is invalid (${summarizeValueForError(o.granularity)})`
+    }
+  }
+  if (!Array.isArray(o.sessionIds)) {
+    return { ok: false, field: 'sessionIds', error: 'must be an array' }
+  }
   const sessionIds = o.sessionIds.filter(
     (s): s is string => typeof s === 'string' && s.trim().length > 0
   )
-  if (sessionIds.length !== o.sessionIds.length) return null
+  if (sessionIds.length !== o.sessionIds.length) {
+    return { ok: false, field: 'sessionIds', error: 'must contain only non-empty strings' }
+  }
 
-  if (
-    !isFiniteNonNeg(o.inputTokens) ||
-    !isFiniteNonNeg(o.cacheReadTokens) ||
-    !isFiniteNonNeg(o.cacheWriteTokens) ||
-    !isFiniteNonNeg(o.outputTokens) ||
-    !isFiniteNonNeg(o.reasoningTokens) ||
-    !isFiniteNonNeg(o.turns) ||
-    !isFiniteNonNeg(o.firstTimestampMs) ||
-    !isFiniteNonNeg(o.lastTimestampMs)
-  ) {
-    return null
+  const numericFields = [
+    'inputTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'outputTokens',
+    'reasoningTokens',
+    'turns',
+    'firstTimestampMs',
+    'lastTimestampMs'
+  ] as const
+  for (const field of numericFields) {
+    if (!isFiniteNonNeg(o[field])) {
+      return { ok: false, field, error: 'must be a non-negative finite number' }
+    }
+  }
+
+  const rawFirstTs = o.firstTimestampMs as number
+  const rawLastTs = o.lastTimestampMs as number
+  if (rawLastTs < rawFirstTs) {
+    return {
+      ok: false,
+      field: 'lastTimestampMs',
+      error: `(${rawLastTs}) must be >= firstTimestampMs (${rawFirstTs})`
+    }
   }
 
   const granularity: UsageGranularity =
@@ -182,61 +278,102 @@ export function sanitizeRemoteBucket(raw: unknown): AggregatedBucket | null {
     typeof o.branch === 'string' && o.branch.trim() ? o.branch.trim() : undefined
 
   return {
-    day: o.day,
-    hour: o.hour,
-    provider: o.provider as ProviderId,
-    model: o.model.trim(),
-    origin: o.origin as UsageOrigin,
-    env: typeof o.env === 'string' && o.env.trim() ? o.env.trim() : 'native',
-    isSubagent: Boolean(o.isSubagent),
-    projectName:
-      typeof o.projectName === 'string' && o.projectName.trim()
-        ? o.projectName.trim()
-        : 'Unassigned',
-    ...(branch ? { branch } : {}),
-    granularity,
-    inputTokens: Math.floor(o.inputTokens),
-    cacheReadTokens: Math.floor(o.cacheReadTokens),
-    cacheWriteTokens: Math.floor(o.cacheWriteTokens),
-    outputTokens: Math.floor(o.outputTokens),
-    reasoningTokens: Math.floor(o.reasoningTokens),
-    turns: Math.floor(o.turns),
-    sessionIds,
-    firstTimestampMs: Math.floor(o.firstTimestampMs),
-    lastTimestampMs: Math.floor(o.lastTimestampMs)
+    ok: true,
+    bucket: {
+      day: o.day,
+      hour: o.hour,
+      provider: o.provider as ProviderId,
+      model: o.model.trim(),
+      origin: o.origin as UsageOrigin,
+      env: typeof o.env === 'string' && o.env.trim() ? o.env.trim() : 'native',
+      isSubagent: o.isSubagent ?? false,
+      projectName:
+        typeof o.projectName === 'string' && o.projectName.trim()
+          ? o.projectName.trim()
+          : 'Unassigned',
+      ...(branch ? { branch } : {}),
+      granularity,
+      inputTokens: Math.floor(o.inputTokens as number),
+      cacheReadTokens: Math.floor(o.cacheReadTokens as number),
+      cacheWriteTokens: Math.floor(o.cacheWriteTokens as number),
+      outputTokens: Math.floor(o.outputTokens as number),
+      reasoningTokens: Math.floor(o.reasoningTokens as number),
+      turns: Math.floor(o.turns as number),
+      sessionIds,
+      firstTimestampMs: Math.floor(rawFirstTs),
+      lastTimestampMs: Math.floor(rawLastTs)
+    }
+  }
+}
+
+export function sanitizeRemoteBucket(raw: unknown): AggregatedBucket | null {
+  const res = validateRemoteBucketWithReason(raw)
+  return res.ok ? res.bucket : null
+}
+
+export function validatePeerUsageResponseDetailed(
+  data: unknown
+): { ok: true; response: PeerUsageResponse } | { ok: false; error: string } {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, error: 'response body must be a JSON object' }
+  }
+  const o = data as Record<string, unknown>
+  if (typeof o.machineId !== 'string' || !o.machineId.trim()) {
+    return { ok: false, error: 'machineId must be a non-empty string' }
+  }
+  if (typeof o.alias !== 'string') {
+    return { ok: false, error: 'alias must be a string' }
+  }
+  if (typeof o.platform !== 'string') {
+    return { ok: false, error: 'platform must be a string' }
+  }
+  if (o.range !== undefined) {
+    if (!o.range || typeof o.range !== 'object' || Array.isArray(o.range)) {
+      return { ok: false, error: 'range must be a plain object' }
+    }
+    const r = o.range as Record<string, unknown>
+    if (!isFiniteNonNeg(r.from)) {
+      return { ok: false, error: 'range.from must be a non-negative finite number' }
+    }
+    if (!isFiniteNonNeg(r.to)) {
+      return { ok: false, error: 'range.to must be a non-negative finite number' }
+    }
+    if (r.to < r.from) {
+      return { ok: false, error: `range.to (${r.to}) must be >= range.from (${r.from})` }
+    }
+  }
+  if (!Array.isArray(o.buckets)) {
+    return { ok: false, error: 'buckets must be an array' }
+  }
+
+  const sanitizedBuckets: AggregatedBucket[] = []
+  for (let i = 0; i < o.buckets.length; i++) {
+    const bucketRes = validateRemoteBucketWithReason(o.buckets[i])
+    if (!bucketRes.ok) {
+      // Reject payloads containing malformed buckets rather than silently poisoning KPIs or crashing
+      const detail = bucketRes.field
+        ? `bucket[${i}].${bucketRes.field} ${bucketRes.error}`
+        : `bucket[${i}] ${bucketRes.error}`
+      return { ok: false, error: detail }
+    }
+    sanitizedBuckets.push(bucketRes.bucket)
+  }
+
+  return {
+    ok: true,
+    response: {
+      ...(o as unknown as PeerUsageResponse),
+      machineId: o.machineId.trim(),
+      alias: o.alias.trim() || o.machineId.trim(),
+      platform: o.platform.trim() || 'unknown',
+      buckets: sanitizedBuckets
+    }
   }
 }
 
 export function validateAndSanitizePeerUsageResponse(data: unknown): PeerUsageResponse | null {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
-  const o = data as Record<string, unknown>
-  if (
-    typeof o.machineId !== 'string' ||
-    !o.machineId.trim() ||
-    typeof o.alias !== 'string' ||
-    typeof o.platform !== 'string' ||
-    !Array.isArray(o.buckets)
-  ) {
-    return null
-  }
-
-  const sanitizedBuckets: AggregatedBucket[] = []
-  for (const rawBucket of o.buckets) {
-    const clean = sanitizeRemoteBucket(rawBucket)
-    if (!clean) {
-      // Reject payloads containing malformed buckets rather than silently poisoning KPIs or crashing
-      return null
-    }
-    sanitizedBuckets.push(clean)
-  }
-
-  return {
-    ...(o as unknown as PeerUsageResponse),
-    machineId: o.machineId.trim(),
-    alias: o.alias.trim() || o.machineId.trim(),
-    platform: o.platform.trim() || 'unknown',
-    buckets: sanitizedBuckets
-  }
+  const res = validatePeerUsageResponseDetailed(data)
+  return res.ok ? res.response : null
 }
 
 function isValidPeerMetaResponse(data: unknown): data is PeerMetaResponse {
@@ -518,11 +655,11 @@ export async function pullRemotePeers(options: {
             snapshot: cached
           }
         }
-        const validated =
+        const validation =
           status >= 200 && status < 300
-            ? validateAndSanitizePeerUsageResponse(body)
+            ? validatePeerUsageResponseDetailed(body)
             : null
-        if (!validated) {
+        if (!validation || !validation.ok) {
           return {
             status: {
               id: peer.id,
@@ -534,12 +671,13 @@ export async function pullRemotePeers(options: {
               lastSyncedAt: cached?.lastSyncedAt ?? null,
               error:
                 status >= 200 && status < 300
-                  ? 'Invalid /v1/usage response payload'
+                  ? `Invalid /v1/usage response payload: ${validation?.error ?? 'unknown error'}`
                   : `HTTP ${status}`
             },
             snapshot: cached
           }
         }
+        const validated = validation.response
 
         const rawAlias =
           body && typeof body === 'object' && !Array.isArray(body) && typeof (body as Record<string, unknown>).alias === 'string'
