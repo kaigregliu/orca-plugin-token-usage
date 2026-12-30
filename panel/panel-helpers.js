@@ -547,3 +547,45 @@ export function formatDiscoveryToastMessage(unaddedCount, alreadyAddedCount, war
     isError: false
   }
 }
+
+/**
+ * Resolves whether the Shared Bearer Token configuration section should be expanded.
+ * - Collapsed by default when a token is already configured (`hasToken === true`) and neither a
+ *   newly generated token banner nor an unsaved token input draft needs attention.
+ * - Expanded by default when no token is configured (`hasToken === false`).
+ * - Honors explicit user toggle overrides (`userExpanded: true | false`) while `hasToken` stays
+ *   unchanged, and resets stale overrides when `hasToken` transitions.
+ */
+export function resolveTokenSectionExpanded({
+  hasToken,
+  previousHasToken = null,
+  userExpanded = null,
+  hasGeneratedToken = false,
+  hasPendingTokenInput = false
+} = {}) {
+  const configured = Boolean(hasToken)
+  let nextUserExpanded = typeof userExpanded === 'boolean' ? userExpanded : null
+
+  if (typeof previousHasToken === 'boolean' && previousHasToken !== configured) {
+    if (!configured) {
+      nextUserExpanded = null
+    } else if (!hasGeneratedToken && !hasPendingTokenInput) {
+      nextUserExpanded = null
+    }
+  }
+
+  if (nextUserExpanded !== null) {
+    return {
+      expanded: nextUserExpanded,
+      userExpanded: nextUserExpanded,
+      hasToken: configured
+    }
+  }
+
+  const expanded = !configured || Boolean(hasGeneratedToken) || Boolean(hasPendingTokenInput)
+  return {
+    expanded,
+    userExpanded: null,
+    hasToken: configured
+  }
+}

@@ -14,6 +14,7 @@ import {
   formatSuggestedHostLabel,
   isUnauthorizedPeerError,
   reconcileSelectedMachine,
+  resolveTokenSectionExpanded,
   savePeerServerWithOptionalToken,
   sliceHeatmapCellsToWeeks
 } from './panel-helpers.js'
@@ -32,6 +33,10 @@ const state = {
   snapshot: null,
   loading: false,
   lastGeneratedToken: '',
+  generatedTokenCopied: false,
+  tokenSectionUserExpanded: null,
+  tokenSectionExpanded: true,
+  lastKnownHasToken: null,
   peerTestFeedback: {},
   peerAddFeedback: null,
   lastAddedPeerId: null,
@@ -578,6 +583,31 @@ function hasUnsavedBearerToken() {
   return Boolean(token && token !== state.lastGeneratedToken)
 }
 
+function syncTokenSectionVisibility(hasToken) {
+  const next = resolveTokenSectionExpanded({
+    hasToken,
+    previousHasToken: state.lastKnownHasToken,
+    userExpanded: state.tokenSectionUserExpanded,
+    hasGeneratedToken: Boolean(state.lastGeneratedToken),
+    hasPendingTokenInput: hasUnsavedBearerToken()
+  })
+  state.tokenSectionExpanded = next.expanded
+  state.tokenSectionUserExpanded = next.userExpanded
+  state.lastKnownHasToken = next.hasToken
+
+  const body = $('tokenSectionBody')
+  if (body) {
+    body.classList.toggle('hidden', !next.expanded)
+  }
+  const toggleBtn = $('btnToggleTokenSection')
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', String(next.expanded))
+    toggleBtn.title = next.expanded
+      ? 'Click to collapse token configuration'
+      : 'Click to edit or rotate the shared Bearer token'
+  }
+}
+
 function updateServerDirtyIndicator() {
   const dirty = state.dirtyServerForm || hasUnsavedBearerToken()
   const btn = $('btnSaveServer')
@@ -834,6 +864,7 @@ function renderSourcesAndPeers(snap, options = {}) {
   if (tokenDisplay) {
     tokenDisplay.value = state.lastGeneratedToken || ''
   }
+  syncTokenSectionVisibility(Boolean(ps.hasToken))
 
   // Discovered Orca peers (always filtered against currently configured remote peers)
   const remoteConfigs = snap.settings.remotePeers || []
@@ -1069,6 +1100,9 @@ async function copyGeneratedToken() {
         : undefined
   })
   if (result.ok) {
+    if (token === state.lastGeneratedToken) {
+      state.generatedTokenCopied = true
+    }
     showToast('Copied Bearer token — paste this exact token onto your other machines.')
     return
   }
@@ -1268,6 +1302,11 @@ function wireEvents() {
     updateServerDirtyIndicator()
   })
 
+  $('btnToggleTokenSection').addEventListener('click', () => {
+    state.tokenSectionUserExpanded = !state.tokenSectionExpanded
+    syncTokenSectionVisibility(Boolean(state.snapshot?.peerServer?.hasToken))
+  })
+
   $('suggestedHostsRow').addEventListener('click', (ev) => {
     const btn = ev.target.closest('.host-pill')
     if (!btn || !btn.dataset.host) return
@@ -1288,6 +1327,8 @@ function wireEvents() {
       const clearSavedTokenUi = () => {
         $('inputBearerToken').value = ''
         state.lastGeneratedToken = ''
+        state.generatedTokenCopied = false
+        state.tokenSectionUserExpanded = null
         state.peerTestFeedback = {}
         updateServerDirtyIndicator()
       }
@@ -1302,6 +1343,17 @@ function wireEvents() {
           lastGeneratedToken: state.lastGeneratedToken,
           onTokenSaved: clearSavedTokenUi
         })
+        if (
+          !savedToken &&
+          state.lastGeneratedToken &&
+          state.generatedTokenCopied &&
+          !serverRes?.status?.error
+        ) {
+          clearSavedTokenUi()
+        }
+        if (serverRes?.status?.state === 'blocked_no_token') {
+          state.tokenSectionUserExpanded = null
+        }
         state.dirtyServerForm = false
         updateServerDirtyIndicator()
         await fetchDashboard(false, false, true)
@@ -1332,6 +1384,8 @@ function wireEvents() {
         await orca.plugin.request('peer.setToken', { token })
         $('inputBearerToken').value = ''
         state.lastGeneratedToken = ''
+        state.generatedTokenCopied = false
+        state.tokenSectionUserExpanded = null
         state.peerTestFeedback = {}
         updateServerDirtyIndicator()
         await fetchDashboard(false, false, true)
@@ -1349,6 +1403,8 @@ function wireEvents() {
       try {
         const res = await orca.plugin.request('peer.generateToken')
         state.lastGeneratedToken = res.token
+        state.generatedTokenCopied = false
+        state.tokenSectionUserExpanded = null
         state.peerTestFeedback = {}
         $('inputBearerToken').value = res.token
         updateServerDirtyIndicator()

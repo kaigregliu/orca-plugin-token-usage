@@ -145,3 +145,17 @@ export declare function formatDiscoveryToastMessage(
   alreadyAddedCount: number,
   warning?: string
 ): { message: string; isError: boolean }
+
+export interface TokenSectionExpandedState {
+  expanded: boolean
+  userExpanded: boolean | null
+  hasToken: boolean
+}
+
+export declare function resolveTokenSectionExpanded(options?: {
+  hasToken?: boolean
+  previousHasToken?: boolean | null
+  userExpanded?: boolean | null
+  hasGeneratedToken?: boolean
+  hasPendingTokenInput?: boolean
+}): TokenSectionExpandedState

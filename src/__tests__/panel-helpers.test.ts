@@ -13,6 +13,7 @@ import {
   formatPeerErrorReason,
   formatSuggestedHostLabel,
   isUnauthorizedPeerError,
+  resolveTokenSectionExpanded,
   savePeerServerWithOptionalToken,
   sliceHeatmapCellsToWeeks
 } from '../../panel/panel-helpers.js'
@@ -551,5 +552,100 @@ describe('Panel helpers (heatmap labels, host formatting, combined Peer Server s
       },
       'peer401Formatting'
     )
+  })
+
+  test('resolveTokenSectionExpanded collapses configured tokens by default while preserving generated-token copy and manual toggles', () => {
+    // 1. Already configured on initial load -> collapsed
+    const initConfigured = resolveTokenSectionExpanded({ hasToken: true })
+    assertStrictJson(initConfigured, 'tokenSection.initConfigured')
+    assert.deepEqual(initConfigured, {
+      expanded: false,
+      userExpanded: null,
+      hasToken: true
+    })
+
+    // 2. Not configured on initial load -> expanded
+    const initUnconfigured = resolveTokenSectionExpanded({ hasToken: false })
+    assert.deepEqual(initUnconfigured, {
+      expanded: true,
+      userExpanded: null,
+      hasToken: false
+    })
+
+    // 3. User expands a configured section -> stays expanded across background refreshes
+    const manuallyExpanded = resolveTokenSectionExpanded({
+      hasToken: true,
+      previousHasToken: true,
+      userExpanded: true
+    })
+    assert.deepEqual(manuallyExpanded, {
+      expanded: true,
+      userExpanded: true,
+      hasToken: true
+    })
+
+    // 4. Token transitions false -> true after pasting & saving -> collapses automatically
+    const savedFromUnconfigured = resolveTokenSectionExpanded({
+      hasToken: true,
+      previousHasToken: false,
+      userExpanded: true,
+      hasGeneratedToken: false,
+      hasPendingTokenInput: false
+    })
+    assert.deepEqual(savedFromUnconfigured, {
+      expanded: false,
+      userExpanded: null,
+      hasToken: true
+    })
+
+    // 5. Newly generated token stays expanded so user can copy it, but still respects explicit collapse
+    const justGenerated = resolveTokenSectionExpanded({
+      hasToken: true,
+      previousHasToken: false,
+      userExpanded: null,
+      hasGeneratedToken: true
+    })
+    assert.deepEqual(justGenerated, {
+      expanded: true,
+      userExpanded: null,
+      hasToken: true
+    })
+
+    const manuallyCollapsedWithGenerated = resolveTokenSectionExpanded({
+      hasToken: true,
+      previousHasToken: true,
+      userExpanded: false,
+      hasGeneratedToken: true
+    })
+    assert.deepEqual(manuallyCollapsedWithGenerated, {
+      expanded: false,
+      userExpanded: false,
+      hasToken: true
+    })
+
+    // 6. Token cleared (true -> false) auto-expands even if user had previously collapsed it
+    const clearedToken = resolveTokenSectionExpanded({
+      hasToken: false,
+      previousHasToken: true,
+      userExpanded: false
+    })
+    assert.deepEqual(clearedToken, {
+      expanded: true,
+      userExpanded: null,
+      hasToken: false
+    })
+
+    // 7. Unsaved token draft keeps section expanded by default
+    const draftInput = resolveTokenSectionExpanded({
+      hasToken: true,
+      previousHasToken: true,
+      userExpanded: null,
+      hasPendingTokenInput: true
+    })
+    assert.deepEqual(draftInput, {
+      expanded: true,
+      userExpanded: null,
+      hasToken: true
+    })
   })
 })
